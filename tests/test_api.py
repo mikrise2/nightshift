@@ -25,6 +25,11 @@ def test_auth_and_csrf(env):
 
     with TestClient(create_app(env["cfg"])) as c:
         assert c.get("/api/status").status_code == 401
+        # a personal service: search engines are asked not to index anything, the sign-in page included
+        page = c.get("/")
+        assert page.headers["x-robots-tag"].startswith("noindex") and 'name="robots" content="noindex' in page.text
+        assert c.get("/api/status").headers["x-robots-tag"].startswith("noindex")
+        assert c.get("/robots.txt").text == "User-agent: *\nDisallow: /\n"
         assert c.post("/api/login", json={"password": "x"}).status_code == 403  # no CSRF header
         c.headers["X-Nightshift"] = "1"
         assert c.post("/api/login", json={"password": "wrong"}).status_code == 401

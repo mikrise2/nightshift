@@ -174,6 +174,10 @@ Ways in:
   Set `NIGHTSHIFT_COOKIE_SECURE=1` in `.env`. The interface is password-protected, but don't expose it
   without HTTPS.
 
+Nightshift is a personal service: it asks search engines not to index it (`robots.txt`, `X-Robots-Tag`,
+a robots meta tag), and it accepts connections only from localhost and the proxies in
+`NIGHTSHIFT_TRUSTED_PROXIES`. Keep its address to yourself; it is not stored anywhere in the repository.
+
 The interface works on a phone too, so you can check the queue from your mobile.
 
 ### Interface language

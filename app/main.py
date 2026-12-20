@@ -15,7 +15,7 @@ from types import SimpleNamespace
 from typing import Any
 
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -533,16 +533,21 @@ def create_app(cfg: Config | None = None) -> FastAPI:
     app.state.deploys = deploys
     app.state.settings = settings
 
+    # A personal service: search engines must not index its address, not even the sign-in page.
+    robots_tag = {"X-Robots-Tag": "noindex, nofollow, noarchive"}
+
     @app.middleware("http")
     async def security(request: Request, call_next):
         path = request.url.path
         if not peer_allowed(cfg, request.client.host if request.client else None):
-            return JSONResponse({"detail": tr("Access only through the Nightshift address")}, status_code=403)
+            return JSONResponse({"detail": tr("Access only through the Nightshift address")}, status_code=403,
+                                headers=robots_tag)
         if path.startswith("/api/"):
             if request.method not in ("GET", "HEAD", "OPTIONS") and request.headers.get(CSRF_HEADER) != "1":
-                return JSONResponse({"detail": tr("Request refused (no X-Nightshift header)")}, status_code=403)
+                return JSONResponse({"detail": tr("Request refused (no X-Nightshift header)")}, status_code=403,
+                                    headers=robots_tag)
             if path not in ("/api/login", "/api/me") and not auth.check_session(request.cookies.get(COOKIE_NAME)):
-                return JSONResponse({"detail": tr("Please sign in")}, status_code=401)
+                return JSONResponse({"detail": tr("Please sign in")}, status_code=401, headers=robots_tag)
         response = await call_next(request)
         if path.startswith("/static/"):
             # Versioned URLs (?v=hash) never change; anything else must be revalidated.
@@ -552,6 +557,8 @@ def create_app(cfg: Config | None = None) -> FastAPI:
             response.headers.setdefault("Cache-Control", "private, no-store")
         response.headers.setdefault("X-Content-Type-Options", "nosniff")
         response.headers.setdefault("Referrer-Policy", "same-origin")
+        for name, value in robots_tag.items():
+            response.headers.setdefault(name, value)
         if not path.startswith(("/files/", "/claude-files/")):
             response.headers.setdefault("Content-Security-Policy", APP_CSP)
             response.headers.setdefault("X-Frame-Options", "DENY")
@@ -1953,6 +1960,10 @@ def create_app(cfg: Config | None = None) -> FastAPI:
     @app.get("/favicon.svg")
     async def favicon():
         return FileResponse(STATIC_DIR / "favicon.svg", media_type="image/svg+xml")
+
+    @app.get("/robots.txt")
+    async def robots():
+        return PlainTextResponse("User-agent: *\nDisallow: /\n")
 
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
