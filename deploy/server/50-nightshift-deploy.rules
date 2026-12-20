@@ -1,0 +1,15 @@
+// Nightshift may start project deploys: nightshift-deploy@<name>.service (deploy/server/run knows which).
+// Only a start, and not from Claude tasks: caller-check checks the process by its cgroup.
+// Installed by deploy/server/install-deploy-pipeline.sh.
+polkit.addRule(function (action, subject) {
+  if (action.id !== "org.freedesktop.systemd1.manage-units" || subject.user !== "nightshift") return;
+  var unit = action.lookup("unit") || "";
+  if (!/^nightshift-deploy@[a-z0-9-]+\.service$/.test(unit)) return;
+  if (action.lookup("verb") !== "start") return polkit.Result.NO;
+  try {
+    polkit.spawn(["/usr/local/lib/nightshift-deploy/caller-check", String(subject.pid)]);
+    return polkit.Result.YES;
+  } catch (error) {
+    return polkit.Result.NO;
+  }
+});

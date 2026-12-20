@@ -1,0 +1,27 @@
+services:
+  nightshift:
+    build:
+      context: .
+      args:
+        UID: ${UID:-1000}
+        GID: ${GID:-1000}
+    container_name: nightshift
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      NIGHTSHIFT_HOST: 0.0.0.0          # inside the container; outside, the port is open on localhost only
+      NIGHTSHIFT_DATA_DIR: /data
+      NIGHTSHIFT_PROJECTS_ROOT: /projects
+      NIGHTSHIFT_CLAUDE_BIN: /home/nightshift/.local/bin/claude
+    ports:
+      - "127.0.0.1:8787:8787"
+    volumes:
+      - ./data:/data
+      - ${PROJECTS_DIR:-./projects}:/projects
+      # The home folder: Claude Code, its updates, the sign-in and sessions (needed to go on after pauses)
+      - claude-home:/home/nightshift
+    # Let running tasks stop properly and go on after a restart
+    stop_grace_period: 90s
+
+volumes:
+  claude-home:

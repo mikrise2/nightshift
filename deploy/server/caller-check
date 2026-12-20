@@ -1,0 +1,44 @@
+#!/bin/sh
+# Called by the polkit rule 50-nightshift-deploy.rules: may the process PID start a deploy?
+#
+# Yes:
+#   - for the owner from their console: the process and all its ancestors are outside the nightshift service;
+#   - for the "🚀 Deploy" button: Nightshift runs the deploy command in the deploy/ cgroup of its service.
+# No for everything else that runs in the service: Claude tasks (the runs/ cgroup) and what Nightshift runs
+# in app/ — health checks, git with the projects' hooks, remote control sessions. For that:
+#   - the process and all its ancestors up to the main process of the service must be in deploy/;
+#   - the chain must reach the main process of the service (MainPID), not PID 1: a process that came
+#     loose from its parent and moved itself into deploy/ won't pass;
+#   - none of them is Claude Code (process name claude).
+# This guards against an accidental deploy from a task; it is not a sandbox: tasks run as the same user
+# as Nightshift and can get around it on purpose (for example, by changing the code of Nightshift itself).
+# NS_PROC and NS_MAIN_PID are for tests only.
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+proc="${NS_PROC:-/proc}"
+pid="$1"
+case "$pid" in ''|*[!0-9]*) exit 1 ;; esac
+main="${NS_MAIN_PID-$(systemctl show -p MainPID --value nightshift.service 2>/dev/null)}"
+case "$main" in ''|*[!0-9]*) main=0 ;; esac
+in_deploy=0
+depth=0
+while [ "$pid" -gt 1 ]; do
+  depth=$((depth + 1))
+  [ "$depth" -le 64 ] || exit 1
+  cg="$(cat "$proc/$pid/cgroup" 2>/dev/null)" || exit 1
+  comm="$(cat "$proc/$pid/comm" 2>/dev/null)" || exit 1
+  [ "$comm" != claude ] || exit 1
+  if [ "$pid" = "$main" ]; then
+    case "$cg" in */nightshift.service/app) ;; *) exit 1 ;; esac
+    [ "$in_deploy" = 1 ] && exit 0
+    exit 1   # the main process itself, or a child of it outside deploy/
+  fi
+  case "$cg" in
+    */nightshift.service/deploy) in_deploy=1 ;;
+    */nightshift.service|*/nightshift.service/*) exit 1 ;;
+    *) [ "$in_deploy" = 0 ] || exit 1 ;;   # sits in deploy/, but was started outside the service
+  esac
+  pid="$(sed -n 's/^PPid:[[:space:]]*//p' "$proc/$pid/status" 2>/dev/null)"
+  case "$pid" in ''|*[!0-9]*) exit 1 ;; esac
+done
+# reached PID 1: the owner's console; a process of deploy/ that came loose from Nightshift is refused
+[ "$in_deploy" = 0 ]

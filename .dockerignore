@@ -1,0 +1,12 @@
+.env
+data/
+projects/
+.venv/
+.git/
+__pycache__/
+*.pyc
+.pytest_cache/
+tests/
+deploy/
+.local/
+dev/

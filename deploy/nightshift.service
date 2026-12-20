@@ -1,0 +1,33 @@
+# A systemd user service: it runs as your user and sees ~/.local/bin/claude,
+# your Claude sign-in and all the tools of the server.
+#
+#   mkdir -p ~/.config/systemd/user
+#   cp deploy/nightshift.service ~/.config/systemd/user/
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now nightshift
+#   sudo loginctl enable-linger $USER   # so that the service runs without an open SSH session
+#
+# If the project is not in ~/nightshift, fix the paths below.
+
+[Unit]
+Description=Nightshift, a task queue for Claude Code
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/nightshift
+ExecStart=%h/nightshift/.venv/bin/python -m app
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=PYTHONUNBUFFERED=1
+Restart=always
+RestartSec=5
+# Running tasks get a signal for a soft stop and go on after the restart
+KillMode=mixed
+TimeoutStopSec=90
+# Nightshift sorts its processes into cgroups itself: tasks get a separate memory limit,
+# and when memory runs short the kernel ends a task process instead of choking the whole service
+Delegate=yes
+
+[Install]
+WantedBy=default.target

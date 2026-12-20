@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# Entry point of nightshift-deploy@<name>.service: runs the deploy script the owner installed for <name>
+# (install-deploy-pipeline.sh <name>=<script>). <name>-check runs the same script with "check" instead of
+# "deploy": everything except the install itself. Only root-owned scripts in projects/ next to this file run.
+set -u
+LIB=/usr/local/lib/nightshift-deploy
+name="${1:-}"
+action=deploy
+case "$name" in *-check) name="${name%-check}"; action=check ;; esac
+case "$name" in
+  ''|-*|*[!a-z0-9-]*) echo "Invalid deploy name: ${1:-}" >&2; exit 2 ;;
+esac
+script="$LIB/projects/$name.sh"
+if [ ! -f "$script" ]; then
+  echo "Unknown deploy: $name. Install its script: sudo bash install-deploy-pipeline.sh $name=/path/to/script.sh" >&2
+  exit 2
+fi
+exec "$script" "$action"

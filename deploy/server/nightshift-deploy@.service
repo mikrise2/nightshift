@@ -1,0 +1,10 @@
+[Unit]
+Description=Nightshift: deploy of %i (the "🚀 Deploy" button)
+Documentation=file:///home/nightshift/nightshift/deploy/server/README.md
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/lib/nightshift-deploy/run %i
+TimeoutStartSec=50min
+Nice=5

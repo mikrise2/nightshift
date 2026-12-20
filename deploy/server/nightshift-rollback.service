@@ -1,0 +1,7 @@
+[Unit]
+Description=Nightshift: rollback after a failed deploy
+Documentation=file:///home/nightshift/nightshift/deploy/server/README.md
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/lib/nightshift-deploy/nightshift-rollback.sh

@@ -1,0 +1,4 @@
+# For development: the service dependencies plus the tests (python -m pytest -q).
+-r requirements.txt
+pytest>=7
+httpx>=0.24
