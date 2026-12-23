@@ -10,8 +10,9 @@ from conftest import argv_calls, make_repo, wait_for
 
 from app import cgroups, gitops, memguard, proposals
 
-# needs /proc, cgroups, GNU coreutils or systemd: on a Mac these are skipped, the server runs them before a deploy
-LINUX_ONLY = pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux only (checked on the server)")
+# memguard reads /proc on Linux and falls back to psutil elsewhere (macOS, Windows)
+NEEDS_MEMORY_SOURCE = pytest.mark.skipif(not sys.platform.startswith("linux") and memguard.psutil is None,
+                                         reason="needs /proc or psutil")
 
 
 def create_project(client, env, name="demo", **config):
@@ -77,7 +78,7 @@ def test_proposals_can_be_turned_off(client, env):
 
 
 # ---------------------------------------------------------------- memory
-@LINUX_ONLY
+@NEEDS_MEMORY_SOURCE
 def test_memory_reading_works_here():
     mem = memguard.read()
     assert mem is not None and mem.limit > 0 and 0 <= mem.used <= mem.limit * 2
@@ -141,7 +142,7 @@ def test_memory_gate_holds_second_start(client, env, monkeypatch):
     assert sched.memory is not None
 
 
-@LINUX_ONLY
+@NEEDS_MEMORY_SOURCE
 def test_leftovers_of_a_run_are_stopped(tmp_path):
     env = dict(os.environ, **{memguard.RUN_MARK: "987654"})
     # a daemon in its own session (like pg_ctl's postgres) and a plain child
@@ -159,6 +160,91 @@ def test_leftovers_of_a_run_are_stopped(tmp_path):
     proc.wait(timeout=5)
     time.sleep(0.3)
     assert memguard.run_processes(987654) == []
+
+
+class _FakeProc:
+    def __init__(self, pid, environ):
+        self.pid = pid
+        self.info = {"pid": pid, "environ": environ}
+
+
+def _no_proc(monkeypatch, tmp_path):
+    monkeypatch.setattr(memguard, "PROC", tmp_path / "no-proc")  # as on a Mac: no /proc at all
+    monkeypatch.setattr(memguard, "cgroup_dir", lambda: None)
+
+
+def test_memory_reading_falls_back_to_psutil(monkeypatch, tmp_path):
+    _no_proc(monkeypatch, tmp_path)
+
+    class FakePsutil:
+        @staticmethod
+        def virtual_memory():
+            return type("VM", (), {"total": 16000 * memguard.MB, "available": 6000 * memguard.MB})()
+
+    monkeypatch.setattr(memguard, "psutil", FakePsutil)
+    mem = memguard.read()
+    assert mem is not None and mem.source == "system" and mem.pressure == -1.0
+    assert mem.limit == 16000 * memguard.MB and mem.used == 10000 * memguard.MB
+
+    monkeypatch.setattr(memguard, "psutil", None)  # neither /proc nor psutil: no reading, no guard
+    assert memguard.read() is None
+
+
+def test_run_processes_falls_back_to_psutil(monkeypatch, tmp_path):
+    _no_proc(monkeypatch, tmp_path)
+    me = os.getpid()
+    procs = [
+        _FakeProc(101, {memguard.RUN_MARK: "42", "PATH": "/bin"}),
+        _FakeProc(102, {memguard.RUN_MARK: "421"}),           # another run
+        _FakeProc(103, None),                                 # AccessDenied: psutil leaves None
+        _FakeProc(104, {}),
+        _FakeProc(me, {memguard.RUN_MARK: "42"}),             # Nightshift itself never counts
+        _FakeProc(105, {memguard.RUN_MARK: "42"}),
+    ]
+
+    class FakePsutil:
+        @staticmethod
+        def process_iter(attrs):
+            assert "environ" in attrs
+            return iter(procs)
+
+    monkeypatch.setattr(memguard, "psutil", FakePsutil)
+    assert memguard.run_processes(42) == [101, 105]
+
+    class Broken:
+        @staticmethod
+        def process_iter(attrs):
+            raise RuntimeError("boom")
+
+    monkeypatch.setattr(memguard, "psutil", Broken)
+    assert memguard.run_processes(42) == []
+    monkeypatch.setattr(memguard, "psutil", None)
+    assert memguard.run_processes(42) == []
+
+
+def test_leftovers_are_stopped_through_psutil(monkeypatch, tmp_path):
+    if memguard.psutil is None:
+        pytest.skip("psutil is not installed")
+    if os.name == "nt":
+        pytest.skip("kill_leftovers does nothing on Windows")
+    _no_proc(monkeypatch, tmp_path)  # the real psutil, the way it runs on a Mac
+    env = dict(os.environ, **{memguard.RUN_MARK: "987655"})
+    proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"], env=env,
+                            start_new_session=True)
+    try:
+        for _ in range(50):
+            if proc.pid in memguard.run_processes(987655):
+                break
+            time.sleep(0.1)
+        assert proc.pid in memguard.run_processes(987655)
+        assert memguard._alive(proc.pid)
+        assert memguard.kill_leftovers(987655, None, grace=3) >= 1
+        proc.wait(timeout=5)
+        assert not memguard._alive(proc.pid)
+        assert memguard.run_processes(987655) == []
+    finally:
+        if proc.poll() is None:
+            proc.kill()
 
 
 # ---------------------------------------------------------------- branches

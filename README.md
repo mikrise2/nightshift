@@ -307,6 +307,9 @@ it is the service limit minus 160 MB, and the rest stays with Nightshift itself.
 
 Besides that, Nightshift watches the memory:
 - The limit comes from `MemoryHigh`/`MemoryMax` in systemd, otherwise it is all the memory of the machine.
+- On macOS and Windows (no `/proc` and cgroups) the memory of the machine and the processes of a task
+  come from psutil. These systems give no memory pressure numbers, so the stall check below works
+  only on Linux.
 - A second task starts only while less than "A second task only if less memory is used than, %" is used
   (60% by default).
 - If several tasks keep the memory above "Pause when memory runs short" (92%) for longer than ~45 seconds,

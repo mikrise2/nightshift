@@ -56,7 +56,7 @@ If the ssh name or the path on the server differ: `bash dev/setup.sh <ssh host> 
 
 ```bash
 claude                                  # a Claude Code session in the clone's folder; the rules are in CLAUDE.md
-.venv/bin/python -m pytest -q           # tests (what needs Linux, /proc and systemd, is skipped on a Mac)
+.venv/bin/python -m pytest -q           # tests (what needs Linux, cgroups and systemd, is skipped on a Mac)
 bash dev/run-local.sh                   # your own Nightshift on http://127.0.0.1:8788 with a fake Claude
 bash dev/run-local.sh --real            # the same with the laptop's real Claude Code (uses the subscription)
 ```

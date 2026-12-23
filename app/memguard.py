@@ -4,6 +4,9 @@ On the server Nightshift runs in a systemd unit with MemoryHigh/MemoryMax: when 
 a test suite with a database) meet that limit, every process of the unit stalls in memory reclaim and nothing
 moves for hours. The scheduler reads this before starting another run next to a running one, and pauses
 the newest run when the unit stays at its limit.
+
+Linux gives everything through /proc and cgroups; elsewhere (macOS, Windows) psutil fills in the machine's
+memory and the processes of a run, so the guard works on a laptop too.
 """
 from __future__ import annotations
 
@@ -15,6 +18,12 @@ from pathlib import Path
 
 from .i18n import tr
 
+try:  # optional on Linux (/proc is enough), the only source on macOS and Windows
+    import psutil  # type: ignore
+except ImportError:  # pragma: no cover
+    psutil = None
+
+PROC = Path("/proc")  # tests point it elsewhere to take the psutil path
 MB = 1024 * 1024
 
 
@@ -85,15 +94,30 @@ def read() -> MemState | None:
             used = max(0, current - stat.get("inactive_file", 0))  # cache the kernel drops first doesn't count
             return MemState(used, min(limits), _pressure(folder / "memory.pressure"), "cgroup")
     info: dict[str, int] = {}
-    for line in (_read(Path("/proc/meminfo")) or "").splitlines():
+    for line in (_read(PROC / "meminfo") or "").splitlines():
         key, _, rest = line.partition(":")
         parts = rest.split()
         if parts and parts[0].isdigit():
             info[key] = int(parts[0]) * 1024
     total = info.get("MemTotal")
+    if total:
+        return MemState(total - info.get("MemAvailable", 0), total, _pressure(PROC / "pressure" / "memory"), "system")
+    return _psutil_read()
+
+
+def _psutil_read() -> MemState | None:
+    """The machine's memory where there is no /proc (macOS, Windows): no pressure numbers there."""
+    if psutil is None:
+        return None
+    try:
+        vm = psutil.virtual_memory()
+    except Exception:  # noqa: BLE001 - an odd platform must not break the scheduler
+        return None
+    total = int(getattr(vm, "total", 0) or 0)
     if not total:
         return None
-    return MemState(total - info.get("MemAvailable", 0), total, _pressure(Path("/proc/pressure/memory")), "system")
+    available = int(getattr(vm, "available", 0) or 0)
+    return MemState(max(0, total - available), total, -1.0, "system")
 
 
 # ------------------------------------------------------------------ leftovers of a finished run
@@ -103,22 +127,47 @@ RUN_MARK = "NIGHTSHIFT_RUN_ID"
 def run_processes(run_id: int) -> list[int]:
     """Our processes that a run started and that are still alive (found by the environment mark every child
     inherits — daemons such as a test database included)."""
+    if not PROC.is_dir():
+        return _psutil_run_processes(run_id)
     mark = f"{RUN_MARK}={run_id}".encode()
     found: list[int] = []
     me = os.getpid()
     try:
-        entries = os.listdir("/proc")
+        entries = os.listdir(PROC)
     except OSError:
         return found
     for entry in entries:
         if not entry.isdigit() or int(entry) == me:
             continue
         try:
-            with open(f"/proc/{entry}/environ", "rb") as handle:
+            with open(PROC / entry / "environ", "rb") as handle:
                 if mark in handle.read().split(b"\0"):
                     found.append(int(entry))
         except OSError:
             continue
+    return found
+
+
+def _psutil_run_processes(run_id: int) -> list[int]:
+    """run_processes() without /proc: psutil reads the environment of our own user's processes (on macOS
+    through sysctl); the ones it may not read come back without one and are skipped."""
+    if psutil is None:
+        return []
+    want = str(run_id)
+    me = os.getpid()
+    found: list[int] = []
+    try:
+        procs = psutil.process_iter(["pid", "environ"])
+        for proc in procs:
+            info = getattr(proc, "info", None) or {}
+            pid = info.get("pid", getattr(proc, "pid", None))
+            environ = info.get("environ")
+            if pid is None or pid == me or not isinstance(environ, dict):
+                continue
+            if environ.get(RUN_MARK) == want:
+                found.append(int(pid))
+    except Exception:  # noqa: BLE001 - psutil errors on a vanished process must not break cleanup
+        pass
     return found
 
 
@@ -176,10 +225,21 @@ def kill_leftovers(run_id: int, pgid: int | None = None, grace: float = 8.0) -> 
 
 
 def _alive(pid: int) -> bool:
+    if PROC.is_dir():
+        try:
+            with open(PROC / str(pid) / "stat", "rb") as handle:
+                return handle.read().split(b") ", 1)[-1][:1] != b"Z"
+        except OSError:
+            return False
+    if psutil is not None:
+        try:
+            return psutil.Process(pid).status() != psutil.STATUS_ZOMBIE
+        except Exception:  # noqa: BLE001 - NoSuchProcess, AccessDenied, ZombieProcess
+            return False
     try:
-        with open(f"/proc/{pid}/stat", "rb") as handle:
-            return handle.read().split(b") ", 1)[-1][:1] != b"Z"
-    except OSError:
+        os.kill(pid, 0)  # a zombie counts as alive here: the grace period just runs out
+        return True
+    except (ProcessLookupError, PermissionError, OSError):
         return False
 
 
