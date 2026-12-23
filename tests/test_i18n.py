@@ -213,10 +213,11 @@ def test_no_russian_outside_the_dictionaries():
     assert not found, found
 
 
-def test_switching_the_language(client, env):
+def test_switching_the_language(client, env, monkeypatch, capsys):
     """The setting switches the server's texts and the page (with the Russian dictionary) at once."""
-    import subprocess
-    import sys
+    from types import SimpleNamespace
+
+    from app import cli as cli_mod
 
     try:
         assert client.get("/api/tasks/99999").json()["detail"] == "Task not found"
@@ -235,9 +236,21 @@ def test_switching_the_language(client, env):
         client.patch("/api/settings", json={"ui_language": "en"})
     assert client.get("/api/tasks/99999").json()["detail"] == "Task not found"
 
+    # In-process, not `python -m app` in a subprocess: run by a task of Nightshift itself (its cgroup is inherited),
+    # the command would rightly refuse to change a setting. That guard has its own tests in test_selfdeploy.py.
+    monkeypatch.setenv("NIGHTSHIFT_ENV_FILE", env["os_env"]["NIGHTSHIFT_ENV_FILE"])
+    monkeypatch.setenv("NIGHTSHIFT_DATA_DIR", str(env["cfg"].data_dir))
+    monkeypatch.setattr(cli_mod, "claude_in_service", lambda: False)
+
     def cli(*args):
-        return subprocess.run([sys.executable, "-m", "app", "setting", *args], cwd=str(env["root"]), capture_output=True,
-                              text=True, env={**env["os_env"], "NIGHTSHIFT_DATA_DIR": str(env["cfg"].data_dir)})
+        capsys.readouterr()
+        try:
+            cli_mod.setting(list(args))
+            code, message = 0, ""
+        except SystemExit as exc:
+            code, message = (exc.code, "") if isinstance(exc.code, int) else (1, str(exc.code))
+        out, err = capsys.readouterr()
+        return SimpleNamespace(returncode=code, stdout=out, stderr=err + message)
 
     assert cli("ui_language", "ru").returncode == 0
     assert cli("ui_language").stdout.strip() == '"ru"'
@@ -246,3 +259,4 @@ def test_switching_the_language(client, env):
     assert wrong.returncode != 0 and "ui_language" in wrong.stderr
     assert cli("nope").returncode != 0
     assert cli("ui_language", "en").returncode == 0
+    assert i18n.language() == "en"  # the command changed the stored setting, not this process's language

@@ -3,6 +3,7 @@ import time
 
 from conftest import wait_for, write_state
 from test_api import add_task, create_project
+from test_sessions import wait_until
 from test_core import NOW, info, s, tracker  # noqa: F401 - fixtures
 
 from app.usage import check_forced, check_running, check_start
@@ -31,8 +32,8 @@ def test_force_waiting_task_over_cap_hours_and_pause(client, env):
     project_id, _ = create_project(client, env)
     other = add_task(client, project_id, "Ordinary")
     task_id = add_task(client, project_id, "Urgent TURNS:3", run_after="2099-01-01T00:00:00+00:00")
-    time.sleep(1.5)
-    assert client.get("/api/status").json()["scheduler"]["state"] == "waiting"
+    wait_until(lambda: client.get("/api/status").json()["scheduler"]["state"] == "waiting",
+               what="the scheduler to stop at the thresholds")
     hour = time.gmtime().tm_hour
     off = f"{(hour + 5) % 24:02d}:00-{(hour + 6) % 24:02d}:00"
     assert client.patch("/api/settings", json={"active_hours": off, "timezone": "UTC"}).status_code == 200
@@ -74,11 +75,17 @@ def test_force_cannot_beat_the_real_limit(client, env):
     data = wait_for(client, task_id, {"paused", "done", "failed"})
     assert data["task"]["status"] == "paused" and data["task"]["forced"] == 1
     client.post(f"/api/tasks/{task_id}/force")
-    time.sleep(1.5)
+    # Wait for the scheduler's decision on this very task instead of a fixed pause: under load (the full test run
+    # on a small server) its tick can come later than any fixed sleep. Only check_forced, picking a forced queued
+    # task, gives a reason naming Anthropic, and no such task existed before this press.
+    def waits_for_anthropic():
+        state = client.get("/api/status").json()["scheduler"]
+        return state if state["state"] == "waiting" and "Anthropic" in state["reason"] else None
+
+    sched = wait_until(waits_for_anthropic, what="the scheduler to wait for Anthropic's limit")
+    assert sched["until"]
     data = client.get(f"/api/tasks/{task_id}").json()
-    assert data["task"]["status"] == "queued" and len(data["runs"]) == 1
-    sched = client.get("/api/status").json()["scheduler"]
-    assert sched["state"] == "waiting" and "Anthropic" in sched["reason"] and sched["until"]
+    assert data["task"]["status"] == "queued" and len(data["runs"]) == 1, data  # it decided to wait, not to start
     client.post(f"/api/tasks/{task_id}/unqueue")
     assert client.get(f"/api/tasks/{task_id}").json()["task"]["forced"] == 0
     manual = add_task(client, project_id, "Buy a domain", queue=False, kind="manual")
