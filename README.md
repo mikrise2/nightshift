@@ -317,6 +317,8 @@ mkdir -p ~/.nightshift && curl -fsSL -H "Authorization: Bearer nsd_…" https://
 - The agent only makes outgoing HTTPS requests: nothing has to be opened on the computer. The server has to be
   reachable from it (the HTTPS address of a reverse proxy; an SSH tunnel to the laptop alone won't do).
 - The agent updates itself from the server between tasks. A new token (or removing the device) cuts it off.
+- Python from python.org on macOS comes without certificates (`CERTIFICATE_VERIFY_FAILED`); the agent then
+  takes the trusted roots from the macOS keychain itself (or `certifi`, if installed).
 
 **Where a task runs.** The "Where" field of a new task, the "Where to run" field on the task page (while it
 doesn't run) and the default for the project (project settings → "Devices"). A new session can start on a

@@ -290,3 +290,26 @@ def test_device_run_survives_a_restart_of_nightshift(env):
         client.close()
         server.should_exit = True
         thread.join(15)
+
+
+def test_agent_uses_macos_keychain_when_python_has_no_certificates(monkeypatch, tmp_path):
+    """Python from python.org on macOS has no CA certificates: the agent takes the system ones (as curl does)."""
+    import ssl
+
+    from app import agent
+
+    bundle = next((p for p in ("/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt",
+                               "/etc/ssl/cert.pem") if Path(p).is_file()), None)
+    if bundle is None:
+        pytest.skip("no system CA bundle to stand in for the keychain")
+    monkeypatch.setenv("NIGHTSHIFT_AGENT_HOME", str(tmp_path))
+    monkeypatch.delenv("SSL_CERT_FILE", raising=False)
+    monkeypatch.setattr(agent, "_SSL_CONTEXT", None)
+    monkeypatch.setattr(agent.ssl, "create_default_context", lambda: ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT))
+    monkeypatch.setitem(sys.modules, "certifi", None)
+    monkeypatch.setattr(agent.sys, "platform", "darwin")
+    monkeypatch.setattr(agent, "_system_roots_pem", lambda: Path(bundle).read_text())
+    context = agent.ssl_context()
+    assert context.cert_store_stats()["x509_ca"] > 10
+    assert (tmp_path / "cacerts.pem").is_file()
+    assert agent.Api("http://127.0.0.1:1", "nsd_x")._context() is None

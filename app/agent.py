@@ -25,6 +25,7 @@ import platform
 import shutil
 import signal
 import socket
+import ssl
 import subprocess
 import sys
 import tarfile
@@ -79,6 +80,57 @@ def save_config(data: dict[str, Any]) -> None:
 
 # --------------------------------------------------------------------------- talking to the server
 
+MACOS_KEYCHAINS = ("/System/Library/Keychains/SystemRootCertificates.keychain", "/Library/Keychains/System.keychain")
+_SSL_CONTEXT: ssl.SSLContext | None = None
+
+
+def _system_roots_pem() -> str:
+    """The trusted root certificates of macOS (curl and Safari use them) in PEM: Python from python.org
+    doesn't read the keychain and ships with no certificates until “Install Certificates.command” is run."""
+    chunks = []
+    for keychain in MACOS_KEYCHAINS:
+        if not Path(keychain).exists():
+            continue
+        try:
+            out = subprocess.run(["security", "find-certificate", "-a", "-p", keychain],
+                                 capture_output=True, text=True, timeout=60)
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if out.returncode == 0:
+            chunks.append(out.stdout)
+    return "".join(chunks)
+
+
+def ssl_context() -> ssl.SSLContext:
+    """Python's default certificates; when it has none (python.org builds on macOS), certifi if installed,
+    otherwise the macOS keychain, saved to ~/.nightshift/cacerts.pem."""
+    global _SSL_CONTEXT
+    if _SSL_CONTEXT is not None:
+        return _SSL_CONTEXT
+    context = ssl.create_default_context()
+    if not context.cert_store_stats().get("x509_ca") and not os.environ.get("SSL_CERT_FILE"):
+        cafile = None
+        try:
+            import certifi  # type: ignore[import-not-found]
+
+            cafile = certifi.where()
+        except ImportError:
+            if sys.platform == "darwin":
+                pem = _system_roots_pem()
+                if "BEGIN CERTIFICATE" in pem:
+                    target = agent_home() / "cacerts.pem"
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_text(pem, encoding="utf-8")
+                    cafile = str(target)
+        if cafile:
+            try:
+                context.load_verify_locations(cafile=cafile)
+                log.info("TLS: Python has no certificates of its own, using %s", cafile)
+            except (OSError, ssl.SSLError) as exc:
+                log.warning("TLS: could not load %s: %s", cafile, exc)
+    _SSL_CONTEXT = context
+    return context
+
 class ApiError(Exception):
     def __init__(self, status: int, detail: str):
         super().__init__(f"HTTP {status}: {detail}")
@@ -89,6 +141,9 @@ class Api:
     def __init__(self, server: str, token: str):
         self.server = server.rstrip("/")
         self.token = token
+
+    def _context(self) -> ssl.SSLContext | None:
+        return ssl_context() if self.server.startswith("https:") else None
 
     def request(self, method: str, path: str, payload: Any = None, data: bytes | None = None,
                 timeout: float = 60.0, raw: bool = False, content_type: str = "application/json") -> Any:
@@ -102,7 +157,7 @@ class Api:
         if body is not None:
             req.add_header("Content-Type", content_type)
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310 - the owner's own server
+            with urllib.request.urlopen(req, timeout=timeout, context=self._context()) as resp:  # noqa: S310
                 content = resp.read()
         except urllib.error.HTTPError as exc:
             text = exc.read().decode("utf-8", "replace")
@@ -122,7 +177,8 @@ class Api:
         req.add_header("Authorization", f"Bearer {self.token}")
         req.add_header("User-Agent", f"nightshift-agent/{__version__}")
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp, open(tmp, "wb") as fh:  # noqa: S310
+            with urllib.request.urlopen(req, timeout=timeout, context=self._context()) as resp, \
+                    open(tmp, "wb") as fh:  # noqa: S310
                 shutil.copyfileobj(resp, fh, 1024 * 1024)
         except urllib.error.HTTPError as exc:
             tmp.unlink(missing_ok=True)
