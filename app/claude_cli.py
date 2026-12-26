@@ -28,7 +28,7 @@ API_ENV_VARS = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN")
 # The service's own secrets: `claude` and every command it runs inherit the environment, so none of these
 # may get there. The API key is handed over as ANTHROPIC_API_KEY, and only to runs billed to it.
 SERVICE_SECRET_VARS = ("NIGHTSHIFT_PASSWORD", "NIGHTSHIFT_API_KEY", "NIGHTSHIFT_TELEGRAM_TOKEN",
-                       "NIGHTSHIFT_WEBHOOK_URL")
+                       "NIGHTSHIFT_WEBHOOK_URL", "NIGHTSHIFT_AGENT_TOKEN")
 
 MIN_PERMISSION_PROMPTS = (2, 1, 259)
 

@@ -86,3 +86,12 @@ Roll back by hand: `ssh nightshift 'cd projects/nightshift && bash deploy/rollba
 
 If the repository on the server was recreated, run `bash dev/setup.sh` again: it turns on
 `receive.denyCurrentBranch=updateInstead` there (without it a push to the server's current branch is refused).
+
+## Tasks of this project on the laptop (a device)
+
+Besides sessions in the clone, Nightshift itself can hand tasks to the laptop: connect it as a device
+(Settings → Devices, see "Devices" in the main README) and in the settings of the Nightshift project set
+"Git address for devices" to the server repository as the laptop reaches it (`nightshift:projects/nightshift`
+with the ssh name from step 1; the server folder has no origin to take it from). A task chosen to run on the
+laptop works in `<--dir>/<folder>`, commits and pushes to the server like `git push server main`, so the
+same rule holds: the push is refused while the server's working folder has uncommitted edits.

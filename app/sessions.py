@@ -31,6 +31,11 @@ def claude_home() -> Path:
     return Path(raw).expanduser() if raw else Path.home() / ".claude"
 
 
+def project_folder_name(cwd: str) -> str:
+    """The folder under ~/.claude/projects where the CLI keeps the sessions started in cwd."""
+    return re.sub(r"[^A-Za-z0-9]", "-", cwd)
+
+
 def valid_session_id(value: str) -> bool:
     return bool(UUID_RE.match(value or ""))
 

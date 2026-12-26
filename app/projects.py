@@ -39,6 +39,12 @@ PROJECT_DEFAULTS: dict[str, Any] = {
     # Claude cloud: a scheduled task (routine) with an API trigger starts new cloud sessions for this
     # project. Its Fire URL lives here; the token is kept separately and never sent to the browser.
     "cloud_fire_url": "",
+    # Devices (computers with the Nightshift agent). device_id: where new tasks of the project run (0 = the server).
+    "device_id": 0,
+    "device_folder": "",       # folder inside the device's projects folder ('' = from the project name)
+    "device_git_url": "",      # cloned on a device that has no copy yet ('' = origin of the server folder)
+    "device_push": True,       # push the auto-commit from the device, so other devices and the server get it
+    "env_file": ".env",        # where the project's environment kept on the server is written on devices
 }
 
 UNIT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9@._:\\-]{0,199}$")  # no leading “-”: never an option
@@ -52,6 +58,9 @@ AUTOCONFIG_KEYS = ("services", "health_url", "health_cmd", "links", "server_note
 FIRE_URL_RE = re.compile(r"^https://api\.anthropic\.com/v1/claude_code/routines/trig_[A-Za-z0-9]+/fire$")
 
 RC_SPAWN_MODES = ("same-dir", "worktree", "session")
+
+DEVICE_FOLDER_RE = re.compile(r"^[A-Za-z0-9._-][A-Za-z0-9._ -]{0,99}$")
+ENV_FILE_RE = re.compile(r"^[A-Za-z0-9._-][A-Za-z0-9._/-]{0,199}$")
 
 PERMISSION_MODES = ("", "auto", "acceptEdits", "dontAsk", "plan", "bypassPermissions", "default")
 EFFORTS = ("", "low", "medium", "high", "xhigh", "max", "ultracode")
@@ -127,6 +136,16 @@ def clean_config(changes: dict[str, Any], current: dict[str, Any] | None = None)
     if len(links) > 30:
         raise SettingsError(tr("links: no more than 30 links"))
     result["links"] = "\n".join(links)
+    result["device_folder"] = str(result["device_folder"] or "").strip()
+    if result["device_folder"] and (not DEVICE_FOLDER_RE.match(result["device_folder"]) or result["device_folder"] in (".", "..")):
+        raise SettingsError(tr("The folder on devices must be a plain folder name (letters, digits, . _ -)"))
+    result["device_git_url"] = str(result["device_git_url"] or "").strip()
+    if result["device_git_url"] and (result["device_git_url"].startswith("-") or len(result["device_git_url"]) > 500
+                                     or any(c.isspace() for c in result["device_git_url"])):
+        raise SettingsError(tr("device_git_url: a git address without spaces is needed"))
+    result["env_file"] = str(result["env_file"] or "").strip() or ".env"
+    if not ENV_FILE_RE.match(result["env_file"]) or ".." in result["env_file"].split("/"):
+        raise SettingsError(tr("env_file: a file name inside the project is needed, like .env or config/.env"))
     result["cloud_fire_url"] = str(result["cloud_fire_url"] or "").strip()
     if result["cloud_fire_url"] and not FIRE_URL_RE.match(result["cloud_fire_url"]):
         raise SettingsError(tr("The Fire URL should look like https://api.anthropic.com/v1/claude_code/routines/trig_…/fire"))

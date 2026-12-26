@@ -15,16 +15,17 @@ from types import SimpleNamespace
 from typing import Any
 
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from . import __version__, claude_cli, files, gallery, gitops, health, selfdeploy, taskcheck
 from .auth import COOKIE_NAME, CSRF_HEADER, SESSION_TTL, Auth
-from .claude_import import ClaudeStore
+from .claude_import import ClaudeStore, materialize_context
 from .cloud import CloudSessions, token_key
 from .config import BASE_DIR, RESTART_REQUEST, Config, load_config
 from .deploys import DeployError, Deploys
+from .devices import BUNDLE_LIMIT, POLL_SECONDS, SESSION_LIMIT, DeviceHub, build_agent_zip, tar_folder
 from .db import SETTINGS_SPEC, Database, Settings, SettingsError, iso_from_ts, ts_from_iso, utcnow
 from .events import Activity, Broker
 from .i18n import set_language, tr, translate
@@ -35,7 +36,7 @@ from .projects import (
 )
 from .remote import RemoteControl
 from .scheduler import Scheduler
-from .sessions import SessionIndex, owner_project, valid_session_id
+from .sessions import SessionIndex, owner_project, project_folder_name, valid_session_id
 from .telegram import TelegramBot
 from .uploads import MAX_FILES, UPLOAD_LIMIT, UploadError, Uploads
 from .usage import UsageTracker
@@ -85,6 +86,7 @@ class TaskIn(BaseModel):
     run_after: str | None = None
     depends_on: int | None = None
     queue: bool = False
+    device_id: int | None = None   # None: the project's default; 0: the server
 
 
 class TaskPatch(BaseModel):
@@ -98,6 +100,7 @@ class TaskPatch(BaseModel):
     depends_on: int | None = None
     clear_run_after: bool = False
     clear_depends_on: bool = False
+    device_id: int | None = None   # 0: the server
 
 
 class BranchIn(BaseModel):
@@ -133,6 +136,7 @@ class SessionIn(BaseModel):
     effort: str = Field(default="", max_length=20)
     where: str = Field(default="server", pattern="^(server|cloud)$")
     attachments: list[str] = Field(default_factory=list, max_length=MAX_FILES)
+    device_id: int | None = None   # with where=server: None the project's default, 0 the server itself
 
 
 class SessionMessageIn(BaseModel):
@@ -171,6 +175,40 @@ class AutoconfigIn(BaseModel):
 class DiscoverAddIn(BaseModel):
     path: str = Field(min_length=1, max_length=1000)
     name: str = Field(default="", max_length=200)
+
+
+class DeviceIn(BaseModel):
+    name: str = Field(min_length=1, max_length=60)
+
+
+class EnvIn(BaseModel):
+    text: str = Field(default="", max_length=200_000)
+
+
+class AgentHelloIn(BaseModel):
+    info: dict[str, Any] = Field(default_factory=dict)
+
+
+class AgentPollIn(BaseModel):
+    running: list[int] = Field(default_factory=list, max_length=50)
+    wait: bool = True
+
+
+class AgentEventsIn(BaseModel):
+    seq: int | None = None
+    lines: list[str] = Field(default_factory=list, max_length=5000)
+    stderr: list[str] = Field(default_factory=list, max_length=500)
+
+
+class AgentFinishIn(BaseModel):
+    exit_code: int | None = None
+    changes: list[dict[str, Any]] = Field(default_factory=list, max_length=5000)
+    git_before: str | None = None
+    git_after: str | None = None
+    commit_error: str | None = None
+    push_error: str | None = None
+    prepare_error: str | None = None
+    stderr: list[str] = Field(default_factory=list, max_length=200)
 
 
 class ReleaseIn(BaseModel):
@@ -288,6 +326,24 @@ def create_app(cfg: Config | None = None) -> FastAPI:
     deploys.cgroups = scheduler.cgroups
     scheduler.deploying = deploys.running
     deploys.on_finish = lambda _project_id: scheduler.wake()
+    devices = DeviceHub(db)
+    scheduler.devices = devices
+
+    def env_key(project_id: int) -> str:
+        return f"project_env_{int(project_id)}"
+
+    def project_env(project_id: int) -> tuple[str, str]:
+        row = db.one("SELECT config FROM projects WHERE id = ?", (project_id,))
+        name = load_project_config(row["config"] if row else None)["env_file"]
+        return name, settings.internal(env_key(project_id)) or ""
+
+    scheduler.project_env = project_env
+
+    def device_came(_device_id: int) -> None:
+        broker.publish("devices", {})
+        scheduler.wake()
+
+    devices.on_change = device_came
 
     def with_attachments(task_id: int, text: str, tokens: list[str]) -> str:
         """Move the message's uploads next to the task and list them for Claude at the end of the text."""
@@ -532,6 +588,7 @@ def create_app(cfg: Config | None = None) -> FastAPI:
     app.state.sessions = session_index
     app.state.deploys = deploys
     app.state.settings = settings
+    app.state.devices = devices
 
     # A personal service: search engines must not index its address, not even the sign-in page.
     robots_tag = {"X-Robots-Tag": "noindex, nofollow, noarchive"}
@@ -546,7 +603,9 @@ def create_app(cfg: Config | None = None) -> FastAPI:
             if request.method not in ("GET", "HEAD", "OPTIONS") and request.headers.get(CSRF_HEADER) != "1":
                 return JSONResponse({"detail": tr("Request refused (no X-Nightshift header)")}, status_code=403,
                                     headers=robots_tag)
-            if path not in ("/api/login", "/api/me") and not auth.check_session(request.cookies.get(COOKIE_NAME)):
+            # The agent's own requests carry a device token instead of the sign-in cookie (checked in each one).
+            if path not in ("/api/login", "/api/me") and not path.startswith("/api/agent/") \
+                    and not auth.check_session(request.cookies.get(COOKIE_NAME)):
                 return JSONResponse({"detail": tr("Please sign in")}, status_code=401, headers=robots_tag)
         response = await call_next(request)
         if path.startswith("/static/"):
@@ -865,6 +924,7 @@ def create_app(cfg: Config | None = None) -> FastAPI:
             "remote": remote.servers[project_id].public() if project_id in remote.servers else None,
             "cloud": {"fire_url": load_project_config(row["config"])["cloud_fire_url"],
                       "token_set": bool(settings.internal(token_key(project_id)))},
+            "env_lines": len([x for x in (settings.internal(env_key(project_id)) or "").splitlines() if x.strip()]),
             "stats": {**(stats or {}), "avg_week_pct": round(sum(deltas) / len(deltas), 2) if deltas else None},
         }
 
@@ -889,6 +949,9 @@ def create_app(cfg: Config | None = None) -> FastAPI:
                                               ensure_ascii=False)
             except SettingsError as exc:
                 raise HTTPException(400, str(exc)) from exc
+            device_id = json.loads(fields["config"]).get("device_id")
+            if device_id and devices.get(device_id) is None:
+                raise HTTPException(400, tr("Device not found"))
         db.update("projects", project_id, **fields)
         broker.publish("project", {"id": project_id})
         scheduler.wake()
@@ -941,6 +1004,7 @@ def create_app(cfg: Config | None = None) -> FastAPI:
         remove_logs("SELECT log_path FROM runs WHERE project_id = ?", (project_id,))
         db.run("DELETE FROM projects WHERE id = ?", (project_id,))
         db.run("DELETE FROM settings WHERE key = ?", ("_" + token_key(project_id),))
+        db.run("DELETE FROM settings WHERE key = ?", ("_" + env_key(project_id),))
         activity.add(tr("Project “{name}” removed from Nightshift (the files are untouched)", name=row['name']), "info")
         broker.publish("project", {"id": project_id})
         remote.wake()
@@ -1164,8 +1228,20 @@ def create_app(cfg: Config | None = None) -> FastAPI:
     TASK_LIST_SQL = (
         "SELECT t.*, (SELECT r.status FROM runs r WHERE r.task_id = t.id ORDER BY r.id DESC LIMIT 1) AS last_run_status, "
         "(SELECT COUNT(*) FROM runs r WHERE r.task_id = t.id) AS run_count, "
-        "(SELECT p.title FROM tasks p WHERE p.id = t.proposed_by) AS proposed_by_title FROM tasks t "
+        "(SELECT p.title FROM tasks p WHERE p.id = t.proposed_by) AS proposed_by_title, "
+        "(SELECT d.name FROM devices d WHERE d.id = t.device_id) AS device_name FROM tasks t "
     )
+
+    def pick_device(project: dict, chosen: int | None) -> int | None:
+        """Where a new task runs: the device chosen for it, or else the project's default (None = the server)."""
+        if chosen is None:
+            default = int(load_project_config(project["config"])["device_id"] or 0)
+            return default if default and devices.get(default) else None
+        if chosen == 0:
+            return None
+        if devices.get(chosen) is None:
+            raise HTTPException(400, tr("Device not found"))
+        return chosen
 
     @app.get("/api/projects/{project_id}/tasks")
     async def list_tasks(project_id: int):
@@ -1189,12 +1265,14 @@ def create_app(cfg: Config | None = None) -> FastAPI:
         if body.depends_on and not db.one("SELECT id FROM tasks WHERE id = ? AND project_id = ?",
                                           (body.depends_on, project_id)):
             raise HTTPException(400, tr("The task it depends on was not found in this project"))
+        device_id = pick_device(project_row(project_id), body.device_id)
         now = utcnow()
         position = float(db.scalar("SELECT COALESCE(MAX(position), 0) + 1 FROM tasks") or 1)
         task_id = db.insert(
             "tasks", project_id=project_id, title=title, prompt=body.prompt, kind=body.kind, status="todo",
             priority=body.priority, position=position, model=body.model.strip(), effort=body.effort.strip(),
             run_after=_norm_iso(body.run_after), depends_on=body.depends_on or None, created_at=now, updated_at=now,
+            device_id=device_id,
         )
         if body.queue and body.kind == "claude":
             scheduler.queue_task(task_id)
@@ -1227,7 +1305,8 @@ def create_app(cfg: Config | None = None) -> FastAPI:
         if task is None:
             raise HTTPException(404, tr("Task not found"))
         project = project_row(task["project_id"])
-        runs = db.all("SELECT * FROM runs WHERE task_id = ? ORDER BY id DESC", (task_id,))
+        runs = db.all("SELECT r.*, d.name AS device_name FROM runs r LEFT JOIN devices d ON d.id = r.device_id "
+                      "WHERE r.task_id = ? ORDER BY r.id DESC", (task_id,))
         for run in runs:
             run["week_delta"] = _week_delta(run)
             _json(run, "changes", "usage_start", "usage_end")
@@ -1240,6 +1319,7 @@ def create_app(cfg: Config | None = None) -> FastAPI:
             "project": {"id": project["id"], "name": project["name"], "path": project["path"]},
             "running_run_id": handle.run_id if handle else None,
             "stopping": handle.stop_mode if handle else None,
+            "device": devices.public(devices.get(task["device_id"])) if devices.get(task["device_id"]) else None,
         }
 
     @app.patch("/api/tasks/{task_id}")
@@ -1266,6 +1346,12 @@ def create_app(cfg: Config | None = None) -> FastAPI:
             if not db.one("SELECT id FROM tasks WHERE id = ? AND project_id = ?", (body.depends_on, task["project_id"])):
                 raise HTTPException(400, tr("The task it depends on was not found in this project"))
             fields["depends_on"] = body.depends_on
+        if body.device_id is not None:
+            if task["status"] == "running" or scheduler.starting == task_id:
+                raise HTTPException(409, tr("The task is running: where it runs can be changed after it stops"))
+            if body.device_id and devices.get(body.device_id) is None:
+                raise HTTPException(400, tr("Device not found"))
+            fields["device_id"] = body.device_id or None
         if task["status"] == "running" and ("prompt" in fields or "kind" in fields):
             raise HTTPException(409, tr("The text of a running task can't be changed"))
         if fields.get("kind") == "manual" and task["status"] in ("queued", "paused"):
@@ -1437,14 +1523,14 @@ def create_app(cfg: Config | None = None) -> FastAPI:
         return {"items": items[start:stop], "start": start, "total": total}
 
     def new_session_task(project: dict, title: str, prompt: str, model: str, effort: str,
-                         session_id: str | None, cwd: str | None, status: str) -> int:
+                         session_id: str | None, cwd: str | None, status: str, device_id: int | None = None) -> int:
         now = utcnow()
         position = float(db.scalar("SELECT COALESCE(MAX(position), 0) + 1 FROM tasks") or 1)
         return db.insert(
             "tasks", project_id=project["id"], title=title[:300], prompt=prompt, kind="claude", status=status,
             priority=0, position=position, model=model, effort=effort, session_id=session_id, cwd=cwd,
             interactive=1, origin="session", created_at=now, updated_at=now,
-            queued_at=now if status == "queued" else None,
+            queued_at=now if status == "queued" else None, device_id=device_id,
         )
 
     @app.post("/api/sessions")
@@ -1461,7 +1547,8 @@ def create_app(cfg: Config | None = None) -> FastAPI:
 
         session_id = str(_uuid.uuid4())
         task_id = new_session_task(project, title, body.prompt, body.model.strip(), body.effort.strip(),
-                                   session_id, None, "todo" if body.attachments else "queued")
+                                   session_id, None, "todo" if body.attachments else "queued",
+                                   pick_device(project, body.device_id))
         if body.attachments:
             try:
                 prompt = with_attachments(task_id, body.prompt, body.attachments)
@@ -1509,7 +1596,10 @@ def create_app(cfg: Config | None = None) -> FastAPI:
             project = project_row(task["project_id"]) if task else project_for_folder(info.cwd)
             cwd = info.cwd if info.cwd and info.cwd.rstrip("/") != project["path"].rstrip("/") else None
             title = info.title if not body.fork else f"↳ {info.title}"
-            task_id = new_session_task(project, title, info.first_prompt, "", "", session_id, cwd, "done")
+            if task and task.get("device_id"):
+                cwd = None  # the folder of a device session is on the device
+            task_id = new_session_task(project, title, info.first_prompt, "", "", session_id, cwd, "done",
+                                       task.get("device_id") if task else None)
         else:
             task_id = task["id"]
             db.update("tasks", task_id, interactive=1)
@@ -1755,6 +1845,226 @@ def create_app(cfg: Config | None = None) -> FastAPI:
             entries, total = await asyncio.to_thread(read)
         truncated = len(entries) > 1500
         return {"entries": entries[-1500:], "total": total, "truncated": truncated}
+
+    # ------------------------------------------------------------------ devices (the owner's side)
+    def device_or_404(device_id: int) -> dict:
+        device = devices.get(device_id)
+        if device is None:
+            raise HTTPException(404, tr("Device not found"))
+        return device
+
+    def busy_devices() -> dict[int, dict]:
+        return {h.device_id: {"task_id": h.task_id, "title": h.title, "project_name": h.project_name}
+                for h in scheduler.handles.values() if h.device_id}
+
+    @app.get("/api/devices")
+    async def list_devices():
+        busy = busy_devices()
+        return {"devices": [devices.public(d, busy) for d in devices.list()], "version": __version__}
+
+    @app.post("/api/devices")
+    async def create_device(body: DeviceIn):
+        try:
+            device_id, token = devices.create(body.name)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        activity.add(tr("Device “{name}” added", name=body.name.strip()), "info")
+        broker.publish("devices", {})
+        return {"id": device_id, "token": token}
+
+    @app.patch("/api/devices/{device_id}")
+    async def rename_device(device_id: int, body: DeviceIn):
+        device_or_404(device_id)
+        try:
+            devices.rename(device_id, body.name)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        broker.publish("devices", {})
+        return {"ok": True}
+
+    @app.post("/api/devices/{device_id}/token")
+    async def device_token(device_id: int):
+        device = device_or_404(device_id)
+        token = devices.new_token(device_id)
+        activity.add(tr("Device “{name}”: a new token; the old one no longer works", name=device["name"]), "warn")
+        return {"token": token}
+
+    @app.delete("/api/devices/{device_id}")
+    async def delete_device(device_id: int):
+        device = device_or_404(device_id)
+        if any(h.device_id == device_id for h in scheduler.handles.values()):
+            raise HTTPException(409, tr("A task is running on the device: stop it first"))
+        # Its tasks must not quietly move to the server: they leave the queue and wait for a decision.
+        db.run("UPDATE tasks SET status = 'todo', wait_reason = ?, resume_after = NULL, forced = 0, updated_at = ? "
+               "WHERE device_id = ? AND status IN ('queued', 'paused')",
+               (tr("The device was removed: choose where to run the task"), utcnow(), device_id))
+        db.run("UPDATE tasks SET device_id = NULL WHERE device_id = ?", (device_id,))
+        db.run("UPDATE projects SET config = json_set(config, '$.device_id', 0) "
+               "WHERE json_extract(config, '$.device_id') = ?", (device_id,))
+        devices.delete(device_id)
+        activity.add(tr("Device “{name}” removed", name=device["name"]), "info")
+        broker.publish("devices", {})
+        broker.publish("task", {"id": 0, "project_id": 0})
+        return {"ok": True}
+
+    @app.get("/api/projects/{project_id}/env")
+    async def get_project_env(project_id: int):
+        project_row(project_id)
+        name, text = project_env(project_id)
+        return {"file": name, "text": text}
+
+    @app.put("/api/projects/{project_id}/env")
+    async def put_project_env(project_id: int, body: EnvIn):
+        row = project_row(project_id)
+        if "\x00" in body.text:
+            raise HTTPException(400, tr("The text has a zero byte"))
+        if body.text.strip():
+            settings.set_internal(env_key(project_id), body.text)
+        else:
+            db.run("DELETE FROM settings WHERE key = ?", ("_" + env_key(project_id),))
+        activity.add(tr("Project “{name}”: the environment for devices was changed", name=row["name"]), "info", project_id)
+        broker.publish("project", {"id": project_id})
+        return {"ok": True}
+
+    # ------------------------------------------------------------------ the agent's side (a device token)
+    def agent_device(request: Request) -> dict:
+        device = devices.authenticate(request.headers.get("authorization"))
+        if device is None:
+            raise HTTPException(401, tr("Unknown device token: add the device again in Nightshift (Settings → Devices)"))
+        return device
+
+    def agent_run(device: dict, run_id: int) -> dict:
+        run = db.one("SELECT * FROM runs WHERE id = ? AND device_id = ?", (run_id, device["id"]))
+        if run is None:
+            raise HTTPException(404, tr("Run not found"))
+        return run
+
+    @app.get("/api/agent/download")
+    async def agent_download(request: Request):
+        """nightshift-agent.pyz for a device: with its token, or from the signed-in web interface."""
+        if not auth.check_session(request.cookies.get(COOKIE_NAME)):
+            agent_device(request)
+        data = await asyncio.to_thread(build_agent_zip)
+        return Response(data, media_type="application/zip",
+                        headers={"Content-Disposition": 'attachment; filename="nightshift-agent.pyz"'})
+
+    @app.post("/api/agent/hello")
+    async def agent_hello(body: AgentHelloIn, request: Request):
+        device = agent_device(request)
+        devices.touch(device, body.info)
+        broker.publish("devices", {})
+        return {"device": {"id": device["id"], "name": device["name"]}, "version": __version__,
+                "poll": POLL_SECONDS, "language": settings.get("ui_language")}
+
+    @app.post("/api/agent/poll")
+    async def agent_poll(body: AgentPollIn, request: Request):
+        device = agent_device(request)
+        devices.touch(device)
+        stops = scheduler.remote_seen(device["id"], body.running)
+        answer = await devices.poll(device, body.running, timeout=0 if stops or not body.wait else POLL_SECONDS)
+        answer["stops"] = {**answer["stops"], **stops}
+        scheduler.remote_taken(device["id"], answer["jobs"])
+        return answer
+
+    @app.post("/api/agent/runs/{run_id}/events")
+    async def agent_events(run_id: int, body: AgentEventsIn, request: Request):
+        device = agent_device(request)
+        devices.seen[device["id"]] = time.time()
+        return scheduler.remote_events(device["id"], run_id, body.lines, body.stderr, body.seq)
+
+    @app.post("/api/agent/runs/{run_id}/finish")
+    async def agent_finish(run_id: int, body: AgentFinishIn, request: Request):
+        device = agent_device(request)
+        devices.seen[device["id"]] = time.time()
+        return scheduler.remote_finish(device["id"], run_id, body.model_dump())
+
+    @app.get("/api/agent/runs/{run_id}/bundle/{name}")
+    async def agent_bundle(run_id: int, name: str, request: Request):
+        """The run's read-only material as tar.gz: the claude.ai context or the files attached to messages."""
+        device = agent_device(request)
+        run = agent_run(device, run_id)
+        if name == "context":
+            folder = await asyncio.to_thread(materialize_context, claude_store, run["project_id"],
+                                             cfg.data_dir / "claude-context")
+        elif name == "uploads":
+            folder = uploads.task_dir(run["task_id"])
+        else:
+            raise HTTPException(404, tr("Not found"))
+        if folder is None or not folder.is_dir():
+            raise HTTPException(404, tr("Not found"))
+        data = await asyncio.to_thread(tar_folder, folder)
+        if len(data) > BUNDLE_LIMIT:
+            raise HTTPException(413, tr("Too big"))
+        return Response(data, media_type="application/gzip")
+
+    def session_allowed(session_id: str) -> bool:
+        """A device may read only sessions of Nightshift's own runs, not every session on the server."""
+        return valid_session_id(session_id) and bool(
+            db.scalar("SELECT 1 FROM runs WHERE session_id = ? UNION SELECT 1 FROM tasks WHERE session_id = ?",
+                      (session_id, session_id)))
+
+    def session_file(session_id: str) -> Path | None:
+        found = sorted(session_index.root.glob(f"*/{session_id}.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True) \
+            if session_index.root.is_dir() else []
+        return found[0] if found else None
+
+    @app.get("/api/agent/sessions/{session_id}")
+    async def agent_session_get(session_id: str, request: Request):
+        agent_device(request)
+        path = session_file(session_id) if session_allowed(session_id) else None
+        if path is None:
+            raise HTTPException(404, tr("Session not found"))
+        return FileResponse(path, media_type="application/x-ndjson")
+
+    @app.put("/api/agent/sessions/{session_id}")
+    async def agent_session_put(session_id: str, run_id: int, request: Request):
+        """The agent keeps the session on the server after every run (gzip): another device, or the server
+        itself, can go on with it, and the Sessions page shows it."""
+        device = agent_device(request)
+        run = agent_run(device, run_id)
+        task = db.one("SELECT session_id FROM tasks WHERE id = ?", (run["task_id"],))
+        if not valid_session_id(session_id) or session_id not in (run["session_id"], (task or {}).get("session_id")):
+            raise HTTPException(400, tr("The session doesn't belong to this run"))
+        project = project_row(run["project_id"])
+        target = session_file(session_id) or session_index.root / project_folder_name(project["path"]) / f"{session_id}.jsonl"
+
+        def store(chunks_path: Path) -> None:
+            import gzip
+            import shutil as _shutil
+
+            target.parent.mkdir(parents=True, exist_ok=True)
+            tmp = target.with_name(target.name + ".nightshift-tmp")
+            with gzip.open(chunks_path, "rb") as src, open(tmp, "wb") as dst:
+                copied = 0
+                while True:
+                    block = src.read(1024 * 1024)
+                    if not block:
+                        break
+                    copied += len(block)
+                    if copied > SESSION_LIMIT:
+                        raise ValueError("too big")
+                    dst.write(block)
+            os.replace(tmp, target)
+            _shutil.rmtree(chunks_path.parent, ignore_errors=True)
+
+        incoming = cfg.data_dir / "incoming" / f"{run_id}-{os.getpid()}-{time.time_ns()}"
+        incoming.mkdir(parents=True, exist_ok=True)
+        raw = incoming / "session.gz"
+        size = 0
+        try:
+            with raw.open("wb") as fh:
+                async for chunk in request.stream():
+                    size += len(chunk)
+                    if size > SESSION_LIMIT:
+                        raise HTTPException(413, tr("Too big"))
+                    fh.write(chunk)
+            await asyncio.to_thread(store, raw)
+        except (OSError, ValueError, EOFError) as exc:
+            raise HTTPException(400, tr("Could not store the session: {error}", error=exc)) from exc
+        finally:
+            import shutil as _shutil
+            _shutil.rmtree(incoming, ignore_errors=True)
+        return {"ok": True}
 
     # ------------------------------------------------------------------ artifacts & files
     @app.get("/api/projects/{project_id}/artifacts")

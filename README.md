@@ -18,6 +18,9 @@ Your laptop doesn't need to stay open for that.
   (scheduled task). You can write to cloud sessions that are already running with `claude -p --cloud`.
 - **Remote Control.** A project shows up as a computer in the Claude app: its sessions are visible
   on all devices, and new ones can be started from your phone.
+- **Devices.** Your laptop or desktop can run tasks too: connect it with a token and one command, choose
+  on which device a task runs, and follow it on the site as usual. The project's `.env`, the Claude
+  sessions and the material from claude.ai stay on the server, so another computer needs no setup.
 - **Weekly limit protection.** By default the queue doesn't push weekly usage above **90%**.
   If the threshold is reached during a task, the task pauses and after the reset it goes on
   in the same session, from the same place.
@@ -290,6 +293,55 @@ Logs and the command line stay in English.
   in a terminal: run `runuser -l nightshift -c 'cd ~/projects && claude remote-control'` on the server,
   answer "y" and press Ctrl+C. When the week reaches the threshold, Nightshift turns Remote Control off until
   the limit resets.
+
+### Devices: tasks on your own computer
+
+A big project (a Godot game, a mobile app with its SDKs) doesn't fit on a small server, but it is still
+handy to queue its tasks and watch them on the site. A **device** is a computer with the Nightshift agent:
+it asks the server for work, runs `claude -p` in the project's folder on that computer and sends the log
+back, so the task, its log, its cost and its result are in Nightshift as for a task on the server.
+
+**Connecting** (once per computer): **Settings → Devices → Add a device**. The page shows the token and a
+command to paste into a terminal of the computer, for example on macOS or Linux:
+
+```bash
+mkdir -p ~/.nightshift && curl -fsSL -H "Authorization: Bearer nsd_…" https://nightshift.example.com/api/agent/download \
+  -o ~/.nightshift/nightshift-agent.pyz && python3 ~/.nightshift/nightshift-agent.pyz connect \
+  --server https://nightshift.example.com --token nsd_… --dir ~/nightshift --service
+```
+
+- The computer needs Python 3.9+, git and Claude Code signed in there (`claude auth login`, the same account).
+- `--dir` is the folder for the projects on this computer; each project goes into its own subfolder.
+- `--service` starts the agent with the computer (launchd on macOS, a systemd user service on Linux);
+  without it the agent runs in the terminal until Ctrl+C. On Windows the command for PowerShell is next to it.
+- The agent only makes outgoing HTTPS requests: nothing has to be opened on the computer. The server has to be
+  reachable from it (the HTTPS address of a reverse proxy; an SSH tunnel to the laptop alone won't do).
+- The agent updates itself from the server between tasks. A new token (or removing the device) cuts it off.
+
+**Where a task runs.** The "Where" field of a new task, the "Where to run" field on the task page (while it
+doesn't run) and the default for the project (project settings → "Devices"). A new session can start on a
+device too. A task for a device that is offline waits in the queue ("waits for the device … to come online").
+The queue's rules hold for devices as well: the limits (it is the same subscription), the pause, the allowed
+hours and one task per project at a time. A device runs one task at a time and doesn't take the server's
+slots or memory.
+
+**What the server keeps, so that changing computers needs no setup:**
+- *the code*: the project's git address (origin of the server folder, or the one set in the project
+  settings). A device that has no copy yet clones it. After a successful task the device makes the
+  auto-commit and pushes it (can be turned off), so the next task can run on another device or on the server;
+- *the environment*: project settings → "Environment for devices". It is written to `.env` (or the file
+  set there) before every task on a device and added to `.git/info/exclude`, so it never gets into a commit.
+  If the file on the device was different, the old one is saved in `<dir>/.nightshift/env-backups/`;
+- *the Claude sessions*: after every run the agent uploads the session to the server. A follow-up goes on in
+  the same session on any device, and the session is visible on the Sessions page;
+- *the material from claude.ai and the files attached to messages*: they come with each task.
+
+If Nightshift restarts (a deploy) while a task runs on a device, the task goes on there and the new process
+picks it up. If the device itself goes away (shut down, no network) for more than a couple of minutes, the
+task goes back to the queue and continues in the same session when the device is back.
+
+The token gives access only to the agent's side (work for this device, its runs and their sessions), not to the
+web interface. Claude on the device works with the rights of the user who started the agent, as on the server.
 
 **Attachments.** Messages in sessions and task follow-ups can carry files up to 25 MB, up to 10 of them:
 photos, PDF, Word, Excel, PowerPoint and text. The 📎 button, pasting from the clipboard and drag and drop

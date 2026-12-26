@@ -175,6 +175,20 @@ CREATE TABLE IF NOT EXISTS telegram_messages (
     card       INTEGER NOT NULL DEFAULT 0        -- a task card: its buttons refresh it in place
 );
 
+-- Computers that run tasks with the Nightshift agent (a laptop, a desktop): they connect with a token.
+CREATE TABLE IF NOT EXISTS devices (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    name          TEXT NOT NULL,
+    token_hash    TEXT NOT NULL UNIQUE,              -- sha256 of the token; the token itself is shown once
+    platform      TEXT NOT NULL DEFAULT '',
+    root          TEXT NOT NULL DEFAULT '',          -- the folder on the device where projects live
+    agent_version TEXT NOT NULL DEFAULT '',
+    claude_version TEXT NOT NULL DEFAULT '',
+    info          TEXT NOT NULL DEFAULT '{}',
+    created_at    TEXT NOT NULL,
+    last_seen     TEXT
+);
+
 -- Notifications wait here until Telegram accepts them.
 CREATE TABLE IF NOT EXISTS telegram_outbox (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -196,6 +210,8 @@ MIGRATIONS = (
     ("cloud_messages", "forced", "INTEGER NOT NULL DEFAULT 0"),
     ("tasks", "question", "TEXT"),                             # JSON: what Claude asked the owner, until it is answered
     ("tasks", "check_note", "TEXT"),                           # JSON: what “check what is done” found about this task
+    ("tasks", "device_id", "INTEGER REFERENCES devices(id) ON DELETE SET NULL"),  # NULL: runs on the server
+    ("runs", "device_id", "INTEGER REFERENCES devices(id) ON DELETE SET NULL"),
 )
 
 

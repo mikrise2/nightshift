@@ -11,12 +11,12 @@ import threading
 import time
 import uuid
 from collections import deque
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from . import cgroups, claude_cli, gitops, memguard, proposals, questions, taskcheck
+from . import cgroups, claude_cli, devices as devices_mod, gitops, memguard, proposals, questions, taskcheck
 from .config import Config
 from .db import Database, Settings, iso_from_ts, ts_from_iso, utcnow
 from .events import Activity, Broker
@@ -58,6 +58,38 @@ def _fmt_until(ts: float | None) -> str:
     return datetime.fromtimestamp(ts).astimezone().strftime("%d.%m %H:%M")
 
 
+class RemoteProc:
+    """Stands in for subprocess.Popen when the CLI runs on a device: the agent's events come through a queue,
+    signals go to the agent with its next request."""
+
+    pid = 0
+
+    def __init__(self, hub: "devices_mod.DeviceHub", device_id: int, run_id: int):
+        self.hub, self.device_id, self.run_id = hub, device_id, run_id
+        self.returncode: int | None = None
+        self.queue: asyncio.Queue = asyncio.Queue()
+        self.last_contact = time.time()
+        self.taken = False                 # the agent picked the job up
+        self.taken_at = 0.0
+        self.stop: str | None = None       # the strongest signal asked for so far
+        self.finish: dict | None = None    # what the agent reported at the end (or why it was given up)
+        self.next_seq: int | None = None
+
+    def poll(self) -> int | None:
+        return self.returncode
+
+    def signal(self, how: str) -> None:
+        if self.returncode is not None:
+            return
+        order = ("interrupt", "terminate", "kill")
+        if self.stop is None or order.index(how) > order.index(self.stop):
+            self.stop = how
+        if not self.taken and self.hub.drop_job(self.device_id, self.run_id):
+            self.queue.put_nowait(("exit", {"exit_code": None, "not_started": True}))
+            return
+        self.hub.send_stop(self.device_id, self.run_id, self.stop)
+
+
 @dataclass
 class RunHandle:
     task_id: int
@@ -93,6 +125,8 @@ class RunHandle:
     done: asyncio.Event = field(default_factory=asyncio.Event)
     interactive: bool = False
     forced: bool = False                  # started (or told to go on) over the thresholds from the settings
+    device_id: int | None = None          # runs on a device through the agent (proc is a RemoteProc)
+    device_name: str = ""
 
 
 class Scheduler:
@@ -120,6 +154,8 @@ class Scheduler:
         # error text when the answer holds no usable settings.
         self.autoconfig_hook: Any = None
         self.uploads: Any = None  # set by the app: files attached to session messages
+        self.devices: devices_mod.DeviceHub | None = None  # set by the app: computers that run tasks with the agent
+        self.project_env: Any = None  # set by the app: project id -> (file name, text) of its .env kept for devices
         # Set by the app: projects whose deploy is running now (a container of ids) — no task starts there.
         self.deploying: Any = ()
         # Set when the CLI cannot sign in (broken token, expired login): nothing starts until it works.
@@ -153,7 +189,8 @@ class Scheduler:
         """A stop or a restart (a deploy): running tasks are paused, not lost, and go on by themselves after
         the start, in the same session."""
         self._stopping = True
-        handles = list(self.handles.values())
+        # Runs on devices go on there; after the start the agent finds them again (see recover).
+        handles = [h for h in self.handles.values() if h.device_id is None]
         for handle in handles:
             self.request_stop(handle, "shutdown", tr("Nightshift is restarting (a deploy or the service stopping)"))
         if handles:
@@ -195,11 +232,17 @@ class Scheduler:
     def recover(self) -> None:
         """After a crash or restart: nothing can still be 'running'."""
         continue_prompt = self.settings.get("continue_prompt")
+        reattached: set[int] = set()
         for run in self.db.all("SELECT * FROM runs WHERE status = 'running'"):
+            if run.get("device_id") and self._reattach_remote(run):
+                reattached.add(run["task_id"])
+                continue
             self._kill_stale(run.get("pid"))
             self.db.update("runs", run["id"], status="interrupted", finished_at=utcnow(),
                            error=tr("The service was restarted while it ran"))
         for task in self.db.all("SELECT * FROM tasks WHERE status = 'running'"):
+            if task["id"] in reattached:
+                continue
             last = self.db.one("SELECT * FROM runs WHERE task_id = ? ORDER BY id DESC LIMIT 1", (task["id"],))
             started = bool(last and self._log_has_init(last.get("log_path")))
             fields: dict[str, Any] = {"status": "paused", "updated_at": utcnow(), "resume_after": utcnow(),
@@ -213,6 +256,40 @@ class Scheduler:
             self.db.update("tasks", task["id"], **fields)
             self.activity.add(tr("Task “{title}” was paused by a restart: going on", title=task['title']), "warn",
                               task["project_id"], task["id"])
+
+    def _reattach_remote(self, run: dict) -> bool:
+        """A run on a device goes on while Nightshift restarts: wait for its agent to report again."""
+        if self.devices is None:
+            return False
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return False
+        row = self.db.one("SELECT t.*, p.name AS project_name FROM tasks t JOIN projects p ON p.id = t.project_id "
+                          "WHERE t.id = ? AND t.status = 'running'", (run["task_id"],))
+        device = self.devices.get(run["device_id"])
+        if row is None or device is None:
+            return False
+        prior = 0.0
+        if run["kind"] in ("resume", "followup") and run["session_id"]:
+            prior = float(self.db.scalar(
+                "SELECT session_cost FROM runs WHERE session_id = ? AND session_cost IS NOT NULL AND id < ? "
+                "ORDER BY id DESC LIMIT 1", (run["session_id"], run["id"])) or 0.0)
+        proc = RemoteProc(self.devices, device["id"], run["id"])
+        proc.taken, proc.taken_at = True, time.time()
+        handle = RunHandle(
+            task_id=row["id"], project_id=row["project_id"], run_id=run["id"], kind=run["kind"],
+            prompt=run["prompt"] or "", proc=proc, billing=run["billing"], model=run["model"] or "", title=row["title"],
+            project_name=row["project_name"], path="", snapshot={}, auto_commit=False,
+            started=ts_from_iso(run["started_at"]) or time.time(), session_id=run["session_id"] or "",
+            prior_session_cost=prior, last_event=time.time(), interactive=bool(row["interactive"]),
+            forced=bool(row["forced"]), device_id=device["id"], device_name=device["name"],
+        )
+        handle.saw_init = self._log_has_init(run.get("log_path"))
+        self.handles[row["id"]] = handle
+        loop.create_task(self._watch_remote(handle))
+        log.info("run %s on device %s: waiting for the agent after the restart", run["id"], device["id"])
+        return True
 
     @staticmethod
     def _log_has_init(path: str | None) -> bool:
@@ -290,7 +367,7 @@ class Scheduler:
             "task_id": h.task_id, "run_id": h.run_id, "project_id": h.project_id, "title": h.title,
             "project_name": h.project_name, "started": h.started, "billing": h.billing,
             "model": h.reported_model or h.model, "stopping": h.stop_mode, "session_id": h.session_id,
-            "interactive": h.interactive, "forced": h.forced,
+            "interactive": h.interactive, "forced": h.forced, "device_id": h.device_id, "device_name": h.device_name,
         } for h in self.handles.values()]
         return {
             "scheduler": self.state, "running": running, "counts": counts, "usage": self.usage_payload(),
@@ -323,6 +400,7 @@ class Scheduler:
         now = time.time()
         s = self.settings.all()
         self._release_paused(now)
+        self._watch_devices(now)
         self._memory_check(s, now)
         if self.handles:
             await self._probe_during_runs(s, now)
@@ -337,19 +415,22 @@ class Scheduler:
             if self.auth_problem is not None:
                 return self._set_state("auth", self.auth_problem["reason"], None, self.AUTH_RECHECK)
 
-        interactive_running = sum(1 for h in self.handles.values() if h.interactive)
-        queue_running = len(self.handles) - interactive_running
+        # Runs on devices use neither the server's slots nor its memory.
+        local = self._local_handles()
+        interactive_running = sum(1 for h in local if h.interactive)
+        queue_running = len(local) - interactive_running
         slots = int(s.get("session_slots", 1))
         if slots > 0:
             queue_free = queue_running < s["max_parallel"]
             session_free = interactive_running < slots
         else:
-            queue_free = session_free = len(self.handles) < s["max_parallel"]
+            queue_free = session_free = len(local) < s["max_parallel"]
         inside, next_start = active_now(s["active_hours"], s["timezone"], now)
-        allow_queue = queue_free and inside and not s["scheduler_paused"]
+        queue_open = inside and not s["scheduler_paused"]
+        allow_queue = queue_free and queue_open
         # Forced work goes first and ignores the queue's pause and hours, but still needs a free slot.
         picked = (self._next_ready(now, allow_queue=queue_free, allow_sessions=session_free, forced_only=True)
-                  or self._next_ready(now, allow_queue=allow_queue, allow_sessions=session_free))
+                  or self._next_ready(now, allow_queue=allow_queue, allow_sessions=session_free, queue_open=queue_open))
         if picked is None:
             if s["scheduler_paused"]:
                 return self._set_state("paused", tr("The queue is paused"), None, 30)
@@ -363,10 +444,12 @@ class Scheduler:
                 return self._set_state("running", tr("Tasks running: {n}", n=len(self.handles)), None,
                                        15 if len(self.handles) > 1 else 30)
             return self._set_state("idle", tr("The queue is empty"), None, 60)
-        memory_wait = self._memory_block(s, now)
+        on_device = bool(picked.get("device_id"))
+        memory_wait = None if on_device else self._memory_block(s, now)
         if memory_wait:
             return self._set_state("running", memory_wait, None, 15)
-        billing, block = self._choose_billing(s, now)
+        # A device runs Claude with its own sign-in: the server's API key never leaves the server.
+        billing, block = ("subscription", None) if on_device else self._choose_billing(s, now)
         if block is not None:
             return self._set_state("waiting", block.reason, block.until, self._sleep_until(block.until))
         model = self._model_for(picked, s)
@@ -409,7 +492,7 @@ class Scheduler:
         runs the newest is paused; a single run that alone keeps everything stalled is stopped."""
         self.memory = self.cgroups.reading() or memguard.read()
         mem = self.memory
-        active = [h for h in self.handles.values() if not h.stop_mode]
+        active = [h for h in self._local_handles() if not h.stop_mode]
         if mem is None or not active:
             self._mem_strikes = 0
             return
@@ -444,17 +527,21 @@ class Scheduler:
 
     def _memory_block(self, s: dict, now: float) -> str | None:
         """Why another run must not start next to the running ones right now."""
-        if not self.handles:
+        local = self._local_handles()
+        if not local:
             return None
         if now < self._mem_calm_until:
-            return tr("Tasks running: {n} · the next one waits: memory ran short recently", n=len(self.handles))
-        newest = max(h.started for h in self.handles.values())
+            return tr("Tasks running: {n} · the next one waits: memory ran short recently", n=len(local))
+        newest = max(h.started for h in local)
         if now - newest < self.MEM_WARMUP:  # a run that just started has not grown to its real size yet
-            return tr("Tasks running: {n} · the next one starts once it is clear how much memory the first one needs", n=len(self.handles))
+            return tr("Tasks running: {n} · the next one starts once it is clear how much memory the first one needs", n=len(local))
         mem = self.memory
         if mem is not None and mem.pct >= s["mem_start_pct"]:
-            return tr("Tasks running: {n} · the next one waits for memory ({memory})", n=len(self.handles), memory=mem.text())
+            return tr("Tasks running: {n} · the next one waits for memory ({memory})", n=len(local), memory=mem.text())
         return None
+
+    def _local_handles(self) -> list[RunHandle]:
+        return [h for h in self.handles.values() if h.device_id is None]
 
     def _has_ready(self, now: float) -> bool:
         return self._next_ready(now, allow_queue=True, allow_sessions=True) is not None
@@ -501,7 +588,7 @@ class Scheduler:
         rows = self.db.all(
             "SELECT id, project_id, wait_reason FROM tasks WHERE status = 'paused' "
             "AND (resume_after IS NULL OR resume_after <= ? OR (? AND (wait_reason LIKE ? OR wait_reason LIKE ?)))",
-            (iso_from_ts(now), not self.handles, *(v + "%" for v in _variants(MEMORY_REASON))),
+            (iso_from_ts(now), not self._local_handles(), *(v + "%" for v in _variants(MEMORY_REASON))),
         )
         for row in rows:
             reason = (tr("Nightshift works again: going on") if row["wait_reason"] in _variants(RESTART_REASON)
@@ -513,7 +600,8 @@ class Scheduler:
 
     def queue_rows(self) -> list[dict]:
         return self.db.all(
-            "SELECT t.*, p.name AS project_name, p.path AS project_path, p.config AS project_config "
+            "SELECT t.*, p.name AS project_name, p.path AS project_path, p.config AS project_config, "
+            "(SELECT d.name FROM devices d WHERE d.id = t.device_id) AS device_name "
             "FROM tasks t JOIN projects p ON p.id = t.project_id "
             "WHERE t.status IN ('queued', 'running', 'paused') AND t.kind = 'claude' AND p.archived = 0 "
             "ORDER BY CASE t.status WHEN 'running' THEN 0 WHEN 'queued' THEN 1 ELSE 2 END, "
@@ -531,24 +619,37 @@ class Scheduler:
             return tr("a task is already running in this project")
         if row["project_id"] in self.deploying:
             return tr("the project is being deployed")
+        device_id = row.get("device_id")
+        if device_id:
+            device = self.devices.get(device_id) if self.devices is not None else None
+            if device is None:
+                return tr("the device was removed: choose where to run the task")
+            if not self.devices.online(device_id):
+                return tr("waits for the device “{name}” to come online", name=device["name"])
+            if any(h.device_id == device_id for h in self.handles.values()):
+                return tr("the device “{name}” is busy with another task", name=device["name"])
         if row["run_after"] and not row["forced"] and row["run_after"] > iso_from_ts(now):
             return tr("not before {time}", time=_fmt_until(ts_from_iso(row['run_after'])))
         if row["depends_on"]:
             dep = self.db.one("SELECT status, title FROM tasks WHERE id = ?", (row["depends_on"],))
             if dep and dep["status"] != "done":
                 return tr("waits for task #{id} “{title}”", id=row['depends_on'], title=dep['title'])
-        if not row["interactive"] and row.get("next_kind") != "resume" and not row.get("cwd") \
+        if not row["interactive"] and row.get("next_kind") != "resume" and not row.get("cwd") and not device_id \
                 and Path(row["project_path"]).is_dir() and gitops.merge_in_progress(row["project_path"]):
             return tr("a merge (git merge) is not finished in the project folder: the interrupted task finishes it first")
         return None
 
     def _next_ready(self, now: float, allow_queue: bool = True, allow_sessions: bool = True,
-                    forced_only: bool = False) -> dict | None:
+                    forced_only: bool = False, queue_open: bool = True) -> dict | None:
         busy = {h.project_id for h in self.handles.values()}
         for row in self.queue_rows():
             if row["status"] != "queued" or (forced_only and not row["forced"]):
                 continue
-            if not (allow_sessions if row.get("interactive") else allow_queue):
+            if row.get("device_id"):
+                # A device has its own slot; the queue's pause and allowed hours still apply.
+                if not (row.get("interactive") or row["forced"] or queue_open):
+                    continue
+            elif not (allow_sessions if row.get("interactive") else allow_queue):
                 continue
             if self.blocked_reason(row, now, busy) is None:
                 return row
@@ -629,23 +730,22 @@ class Scheduler:
                 self.request_stop(handle, "pause", decision.reason, decision.until)
 
     # ------------------------------------------------------------------ running a task
-    async def _start(self, row: dict, billing: str, model: str, s: dict) -> None:
+    def _fail_start(self, row: dict, message: str, short: str) -> None:
+        task_id, project_id = row["id"], row["project_id"]
+        self.db.update("tasks", task_id, status="failed", updated_at=utcnow(), last_error=message)
+        self.activity.add(tr("Task “{title}” not started: {reason}", title=row['title'], reason=short), "error",
+                          project_id, task_id)
+        self._publish_task(task_id, project_id)
+        self.notifier.send_soon("failed", "❌ " + tr("{project}: “{title}” not started — {reason}", project=row['project_name'],
+                                                      title=row['title'], reason=short),
+                                task_id=task_id, link=f"/#/t/{task_id}")
+
+    async def _plan(self, row: dict, billing: str, model: str, s: dict, remote: bool) -> dict[str, Any]:
+        """What to run: the kind, the prompt, the session and the CLI options. For a device, the server's own
+        folders (attachments, claude.ai material) are replaced by marks the agent fills with its paths."""
         task_id, project_id = row["id"], row["project_id"]
         pcfg = load_project_config(row["project_config"])
-        path = row["project_path"]
-        if row.get("cwd") and Path(row["cwd"]).is_dir():
-            path = row["cwd"]
         interactive = bool(row.get("interactive"))
-        if not Path(path).is_dir():
-            self.db.update("tasks", task_id, status="failed", updated_at=utcnow(),
-                           last_error=tr("Project folder not found: {path}", path=path))
-            self.activity.add(tr("Task “{title}” not started: no folder {path}", title=row['title'], path=path), "error", project_id, task_id)
-            self._publish_task(task_id, project_id)
-            self.notifier.send_soon("failed", "❌ " + tr("{project}: “{title}” not started — no folder {path}", project=row['project_name'],
-                                                          title=row['title'], path=path),
-                                    task_id=task_id, link=f"/#/t/{task_id}")
-            return
-
         resume_id = row["session_id"] if row["session_id"] and row["next_prompt"] else None
         if resume_id:
             kind, prompt, session_id = row["next_kind"] or "resume", row["next_prompt"], resume_id
@@ -657,10 +757,18 @@ class Scheduler:
         # Nobody watches a queued task, so it gets the "work on your own" instructions; a session
         # the user is talking to does not.
         unattended = "" if interactive else s["unattended_prompt"].strip()
-        extra_dirs = claude_cli.split_rules(pcfg["add_dirs"])
+        # The project's extra folders are paths on the server: a device doesn't have them.
+        extra_dirs = [] if remote else claude_cli.split_rules(pcfg["add_dirs"])
+        uploads = False
         if self.uploads is not None and self.uploads.task_dir(task_id).is_dir():
-            extra_dirs.append(str(self.uploads.task_dir(task_id)))  # photos and documents sent with messages
+            uploads = True
+            if remote:
+                prompt = prompt.replace(str(self.uploads.task_dir(task_id)), devices_mod.UPLOADS_MARK)
+                extra_dirs.append(devices_mod.UPLOADS_MARK)
+            else:
+                extra_dirs.append(str(self.uploads.task_dir(task_id)))  # photos and documents sent with messages
         context_note = ""
+        context: Path | None = None
         if self.claude_store is not None:
             try:
                 context = await asyncio.to_thread(materialize_context, self.claude_store, project_id,
@@ -669,10 +777,11 @@ class Scheduler:
                 log.warning("claude context for project %s failed: %s", project_id, exc)
                 context = None
             if context is not None:
-                extra_dirs.append(str(context))
+                folder = devices_mod.CONTEXT_MARK if remote else str(context)
+                extra_dirs.append(folder)
                 context_note = tr("Material of this project from claude.ai (past chats, documents, notes, designs) "
                                   "is in {folder}, with a table of contents in README.md. These are read-only copies: "
-                                  "look there when the task concerns them.", folder=context)
+                                  "look there when the task concerns them.", folder=folder)
         autoconfig = row.get("origin") == "autoconfig"
         checking = row.get("origin") == taskcheck.ORIGIN
         readonly = autoconfig or checking
@@ -704,24 +813,64 @@ class Scheduler:
             max_budget_usd=max_budget,
             add_dirs=extra_dirs,
         )
+        return {"pcfg": pcfg, "kind": kind, "prompt": prompt, "session_id": session_id, "resume_id": resume_id,
+                "spec": spec, "readonly": readonly, "interactive": interactive, "context": context, "uploads": uploads}
+
+    def _prior_cost(self, resume_id: str | None, kind: str) -> float:
+        if not resume_id or kind == "fork":
+            return 0.0
+        return float(self.db.scalar(
+            "SELECT session_cost FROM runs WHERE session_id = ? AND session_cost IS NOT NULL ORDER BY id DESC LIMIT 1",
+            (resume_id,),
+        ) or 0.0)
+
+    def _own_changes(self, task_id: int) -> set[str]:
+        previous = self.db.one(
+            "SELECT changes FROM runs WHERE task_id = ? AND status != 'running' ORDER BY id DESC LIMIT 1", (task_id,)
+        )
+        return {c["path"] for c in json.loads(previous["changes"] or "[]")} if previous else set()
+
+    def _mark_started(self, handle: RunHandle, row: dict, billing: str) -> None:
+        self.db.run(
+            "UPDATE tasks SET status = 'running', session_id = ?, next_prompt = NULL, next_kind = NULL, "
+            "wait_reason = NULL, resume_after = NULL, question = NULL, attempts = attempts + 1, updated_at = ? WHERE id = ?",
+            (handle.session_id, utcnow(), handle.task_id),
+        )
+        self.handles[handle.task_id] = handle
+        started = {"resume": "Task “{title}” resumed", "followup": "Follow-up for task “{title}”",
+                   "fork": "Branch-off from task “{title}”"}.get(handle.kind, "Task “{title}” started")
+        note = tr(" (API credits)") if billing == "api" else ""
+        if handle.device_id:
+            note += tr(" on the device “{name}”", name=handle.device_name)
+        if handle.forced:
+            note += tr(" (beyond the thresholds, by the “Run now” button)")
+        self.activity.add(tr(started, title=row['title']) + note, "info", handle.project_id, handle.task_id)
+        self._publish_task(handle.task_id, handle.project_id)
+        self.broker.publish("status", self.status_payload())
+
+    async def _start(self, row: dict, billing: str, model: str, s: dict) -> None:
+        if row.get("device_id"):
+            await self._start_remote(row, model, s)
+            return
+        task_id, project_id = row["id"], row["project_id"]
+        path = row["project_path"]
+        if row.get("cwd") and Path(row["cwd"]).is_dir():
+            path = row["cwd"]
+        if not Path(path).is_dir():
+            self._fail_start(row, tr("Project folder not found: {path}", path=path), tr("no folder {path}", path=path))
+            return
+        plan = await self._plan(row, billing, model, s, remote=False)
+        pcfg, kind, prompt, session_id, resume_id, spec = (plan["pcfg"], plan["kind"], plan["prompt"],
+                                                           plan["session_id"], plan["resume_id"], plan["spec"])
+        readonly, interactive = plan["readonly"], plan["interactive"]
 
         snap = await asyncio.to_thread(gitops.snapshot, path)
         if kind == "resume" and snap.get("git") and not snap.get("clean"):
             # Leftovers of this task's own interrupted run don't block the final auto-commit.
-            previous = self.db.one(
-                "SELECT changes FROM runs WHERE task_id = ? AND status != 'running' ORDER BY id DESC LIMIT 1", (task_id,)
-            )
-            own = {c["path"] for c in json.loads(previous["changes"] or "[]")} if previous else set()
-            if set(snap.get("dirty") or {}) <= own:
+            if set(snap.get("dirty") or {}) <= self._own_changes(task_id):
                 snap["clean"] = True
                 snap["inherited"] = sorted(snap.get("dirty") or {})
-
-        prior_cost = 0.0
-        if resume_id and kind != "fork":
-            prior_cost = float(self.db.scalar(
-                "SELECT session_cost FROM runs WHERE session_id = ? AND session_cost IS NOT NULL ORDER BY id DESC LIMIT 1",
-                (resume_id,),
-            ) or 0.0)
+        prior_cost = self._prior_cost(resume_id, kind)
 
         run_id = self.db.insert(
             "runs", task_id=task_id, project_id=project_id, kind=kind, status="running", billing=billing,
@@ -758,11 +907,6 @@ class Scheduler:
             return
 
         self.db.update("runs", run_id, pid=proc.pid, log_path=str(log_path))
-        self.db.run(
-            "UPDATE tasks SET status = 'running', session_id = ?, next_prompt = NULL, next_kind = NULL, "
-            "wait_reason = NULL, resume_after = NULL, question = NULL, attempts = attempts + 1, updated_at = ? WHERE id = ?",
-            (session_id, utcnow(), task_id),
-        )
         handle = RunHandle(
             task_id=task_id, project_id=project_id, run_id=run_id, kind=kind, prompt=prompt, proc=proc,
             billing=billing, model=model, title=row["title"], project_name=row["project_name"], path=path,
@@ -770,16 +914,130 @@ class Scheduler:
             prior_session_cost=prior_cost, stdin_text=stdin_text, last_event=time.time(), interactive=interactive,
             forced=bool(row["forced"]),
         )
-        self.handles[task_id] = handle
-        started = {"resume": "Task “{title}” resumed", "followup": "Follow-up for task “{title}”",
-                   "fork": "Branch-off from task “{title}”"}.get(kind, "Task “{title}” started")
-        billing_note = tr(" (API credits)") if billing == "api" else ""
-        if handle.forced:
-            billing_note += tr(" (beyond the thresholds, by the “Run now” button)")
-        self.activity.add(tr(started, title=row['title']) + billing_note, "info", project_id, task_id)
-        self._publish_task(task_id, project_id)
-        self.broker.publish("status", self.status_payload())
+        self._mark_started(handle, row, billing)
         asyncio.create_task(self._watch(handle))
+
+    async def _start_remote(self, row: dict, model: str, s: dict) -> None:
+        """Hands the run to the device's agent; its events come back through remote_events/remote_finish."""
+        task_id, project_id = row["id"], row["project_id"]
+        device = self.devices.get(row["device_id"]) if self.devices is not None else None
+        if device is None:
+            self._fail_start(row, tr("The device chosen for the task was removed: choose where to run it"),
+                             tr("the device was removed"))
+            return
+        plan = await self._plan(row, "subscription", model, s, remote=True)
+        pcfg, kind, prompt, session_id, resume_id = (plan["pcfg"], plan["kind"], plan["prompt"], plan["session_id"],
+                                                     plan["resume_id"])
+        env_name, env_text = self.project_env(project_id) if self.project_env is not None else (".env", "")
+        git_url = pcfg["device_git_url"].strip()
+        if not git_url and Path(row["project_path"]).is_dir():
+            out = await asyncio.to_thread(gitops.git, row["project_path"], "remote", "get-url", "origin", timeout=10)
+            git_url = out.stdout.strip() if out.returncode == 0 else ""
+        folder = pcfg["device_folder"].strip() or devices_mod.folder_slug(row["project_name"])
+        run_id = self.db.insert(
+            "runs", task_id=task_id, project_id=project_id, kind=kind, status="running", billing="subscription",
+            model=model or None, session_id=session_id, prompt=prompt, started_at=utcnow(),
+            usage_start=json.dumps(self.usage.compact()), device_id=device["id"],
+        )
+        log_path = self.cfg.logs_dir / f"run-{run_id}.ndjson"
+        self.db.update("runs", run_id, log_path=str(log_path))
+        readonly = plan["readonly"]
+        job = {
+            "run_id": run_id, "task_id": task_id, "kind": kind, "title": row["title"],
+            "project": {"id": project_id, "name": row["project_name"], "folder": folder, "git_url": git_url,
+                        "env_name": env_name, "env": env_text,
+                        "env_hash": devices_mod.hash_token(env_text) if env_text else ""},
+            "spec": asdict(plan["spec"]),
+            "auto_commit": bool(pcfg["auto_commit"]) and not readonly,
+            "push": bool(pcfg["device_push"]) and not readonly,
+            "commit_body": f"Nightshift task #{task_id} · run #{run_id}\n\nCo-Authored-By: Claude <noreply@anthropic.com>",
+            "own_changes": sorted(self._own_changes(task_id)) if kind == "resume" else [],
+            "context": bool(plan["context"]), "uploads": bool(plan["uploads"]),
+            "language": s["ui_language"],
+        }
+        proc = RemoteProc(self.devices, device["id"], run_id)
+        handle = RunHandle(
+            task_id=task_id, project_id=project_id, run_id=run_id, kind=kind, prompt=prompt, proc=proc,
+            billing="subscription", model=model, title=row["title"], project_name=row["project_name"], path=folder,
+            snapshot={}, auto_commit=job["auto_commit"], started=time.time(), session_id=session_id,
+            prior_session_cost=self._prior_cost(resume_id, kind), last_event=time.time(),
+            interactive=plan["interactive"], forced=bool(row["forced"]), device_id=device["id"], device_name=device["name"],
+        )
+        self._mark_started(handle, row, "subscription")
+        self.devices.send_job(device["id"], job)
+        asyncio.create_task(self._watch_remote(handle))
+
+    # ------------------------------------------------------------------ runs on devices
+    def _remote_handle(self, device_id: int, run_id: int) -> RunHandle | None:
+        for h in self.handles.values():
+            if h.run_id == run_id and h.device_id == device_id and isinstance(h.proc, RemoteProc):
+                return h
+        return None
+
+    def remote_taken(self, device_id: int, jobs: list[dict]) -> None:
+        for job in jobs:
+            h = self._remote_handle(device_id, int(job["run_id"]))
+            if h is not None:
+                h.proc.taken, h.proc.taken_at = True, time.time()
+                h.proc.last_contact = time.time()
+
+    def remote_seen(self, device_id: int, running: list[int]) -> dict[str, str]:
+        """The agent's poll: its running runs are alive; runs it doesn't know (any more) are stopped there."""
+        now = time.time()
+        stops: dict[str, str] = {}
+        known = set()
+        for h in list(self.handles.values()):
+            if h.device_id != device_id or not isinstance(h.proc, RemoteProc):
+                continue
+            known.add(h.run_id)
+            if h.run_id in running:
+                h.proc.last_contact = now
+            elif h.proc.taken and now - h.proc.taken_at > 20 and h.proc.finish is None:
+                # The agent took the job but runs it no more (it was restarted): the run is lost there.
+                h.proc.finish = {"lost": tr("the agent on the device was restarted")}
+                h.proc.queue.put_nowait(("lost", None))
+        for run_id in running:
+            if run_id not in known:
+                stops[str(run_id)] = "kill"
+        return stops
+
+    def remote_events(self, device_id: int, run_id: int, lines: list[str], stderr: list[str],
+                      seq: int | None = None) -> dict:
+        h = self._remote_handle(device_id, run_id)
+        if h is None or h.proc.finish is not None:
+            return {"known": False, "stop": "kill"}
+        proc: RemoteProc = h.proc
+        proc.last_contact = time.time()
+        proc.taken = True
+        if seq is not None and proc.next_seq is not None and seq < proc.next_seq:
+            lines = lines[proc.next_seq - seq:]  # a retry of a batch that partly arrived already
+        if seq is not None:
+            proc.next_seq = max(proc.next_seq or 0, seq + len(lines))
+        for line in lines:
+            proc.queue.put_nowait(("line", line.encode("utf-8", "replace")))
+        for line in stderr:
+            proc.queue.put_nowait(("stderr", line))
+        return {"known": True, "stop": proc.stop}
+
+    def remote_finish(self, device_id: int, run_id: int, payload: dict) -> dict:
+        h = self._remote_handle(device_id, run_id)
+        if h is None or h.proc.finish is not None:
+            return {"known": False}
+        h.proc.last_contact = time.time()
+        h.proc.finish = payload
+        h.proc.queue.put_nowait(("exit", payload))
+        return {"known": True}
+
+    def _watch_devices(self, now: float) -> None:
+        """A run whose device has been silent for minutes is given up; it goes on when the device is back."""
+        for h in list(self.handles.values()):
+            if not isinstance(h.proc, RemoteProc) or h.proc.finish is not None:
+                continue
+            silent = now - h.proc.last_contact
+            if silent > devices_mod.LOST_SECONDS:
+                h.proc.finish = {"lost": tr("the device stopped answering")}
+                self.devices.drop_job(h.device_id, h.run_id)
+                h.proc.queue.put_nowait(("lost", None))
 
     def _publish_log(self, handle: RunHandle, entries: list[dict]) -> None:
         self.broker.publish("log", {"run_id": handle.run_id, "task_id": handle.task_id, "entries": entries})
@@ -826,18 +1084,7 @@ class Scheduler:
                     raw = await queue.get()
                     if raw is None:
                         break
-                    log_file.write(raw if raw.endswith(b"\n") else raw + b"\n")
-                    log_file.flush()
-                    text = raw.decode("utf-8", "replace").strip()
-                    if not text:
-                        continue
-                    try:
-                        event = json.loads(text)
-                    except ValueError:
-                        self._publish_log(h, [{"k": "raw", "text": text[:2000]}])
-                        continue
-                    if isinstance(event, dict):
-                        self._on_event(h, event)
+                    self._take_line(h, raw, log_file)
             exit_code = await asyncio.to_thread(proc.wait)
             await asyncio.to_thread(threads[1].join, 3)
             h.oom_kills = self.cgroups.oom_kills(h.run_id)
@@ -862,6 +1109,55 @@ class Scheduler:
                                     task_id=h.task_id, link=f"/#/t/{h.task_id}")
         finally:
             self.handles.pop(h.task_id, None)
+            h.done.set()
+            self._publish_task(h.task_id, h.project_id)
+            self.broker.publish("status", self.status_payload())
+            self.wake()
+
+    def _take_line(self, h: RunHandle, raw: bytes, log_file) -> None:
+        log_file.write(raw if raw.endswith(b"\n") else raw + b"\n")
+        log_file.flush()
+        text = raw.decode("utf-8", "replace").strip()
+        if not text:
+            return
+        try:
+            event = json.loads(text)
+        except ValueError:
+            self._publish_log(h, [{"k": "raw", "text": text[:2000]}])
+            return
+        if isinstance(event, dict):
+            self._on_event(h, event)
+
+    async def _watch_remote(self, h: RunHandle) -> None:
+        proc: RemoteProc = h.proc
+        exit_code: int | None = None
+        try:
+            log_path = self.cfg.logs_dir / f"run-{h.run_id}.ndjson"
+            with open(log_path, "ab") as log_file:
+                while True:
+                    kind, value = await proc.queue.get()
+                    if kind == "line":
+                        self._take_line(h, value, log_file)
+                    elif kind == "stderr":
+                        h.stderr.append(str(value)[:2000])
+                    elif kind == "exit":
+                        exit_code = value.get("exit_code") if isinstance(value, dict) else None
+                        break
+                    elif kind == "lost":
+                        break
+            proc.returncode = exit_code if isinstance(exit_code, int) else -1
+            await self._finish(h, exit_code if isinstance(exit_code, int) else None)
+        except Exception as exc:  # noqa: BLE001
+            log.exception("run %s failed in the device watcher", h.run_id)
+            proc.returncode = -1
+            if proc.finish is None:
+                proc.finish = {"lost": str(exc)}
+            self.db.update("runs", h.run_id, status="error", finished_at=utcnow(), error=tr("Internal error: {error}", error=exc))
+            self.db.update("tasks", h.task_id, status="failed", last_error=tr("Internal Nightshift error: {error}", error=exc),
+                           updated_at=utcnow())
+        finally:
+            if proc.returncode is not None or not self._stopping:
+                self.handles.pop(h.task_id, None)
             h.done.set()
             self._publish_task(h.task_id, h.project_id)
             self.broker.publish("status", self.status_payload())
@@ -900,8 +1196,11 @@ class Scheduler:
             self._publish_log(h, entries)
 
     # ------------------------------------------------------------------ stopping
-    def _signal(self, proc: subprocess.Popen, how: str) -> None:
+    def _signal(self, proc: subprocess.Popen | RemoteProc, how: str) -> None:
         if proc.poll() is not None:
+            return
+        if isinstance(proc, RemoteProc):
+            proc.signal(how)
             return
         try:
             if how == "interrupt":
@@ -924,7 +1223,7 @@ class Scheduler:
         h.stop_mode, h.stop_reason, h.pause_until = mode, reason, until
         h.stop_at = time.time()
         self.activity.add(tr("Stopping “{title}”: {reason}", title=h.title, reason=reason), "warn", h.project_id, h.task_id)
-        if mode == "memory" or _starts_with(reason, MEMORY_REASON):
+        if h.device_id is None and (mode == "memory" or _starts_with(reason, MEMORY_REASON)):
             # free the memory now: a stalled CLI may take minutes to react to SIGINT while its tests hold it
             killed = memguard.kill_run_tools(h.run_id, h.proc.pid)
             for pid in self.cgroups.processes(h.run_id):
@@ -974,11 +1273,29 @@ class Scheduler:
 
         changes: list[dict] = []
         git_after: str | None = None
-        try:
-            changes, git_after = await asyncio.to_thread(gitops.changes_since, h.path, h.snapshot)
-        except Exception:  # noqa: BLE001
-            log.exception("change detection failed for run %s", h.run_id)
-        if (success and h.auto_commit and h.snapshot.get("git") and h.snapshot.get("clean")
+        remote: dict | None = (h.proc.finish or {}) if isinstance(h.proc, RemoteProc) else None
+        device_lost = bool(remote and remote.get("lost"))
+        if device_lost:
+            success = False
+        if remote is not None:
+            # The agent detected the changes and made the auto-commit (and the push) on the device.
+            changes = [c for c in remote.get("changes") or [] if isinstance(c, dict)][:2000]
+            git_after = remote.get("git_after") if isinstance(remote.get("git_after"), str) else None
+            for key, text in (("commit_error", "Auto-commit failed: {error}"), ("push_error", "Push after the task failed: {error}"),
+                              ("prepare_error", "The device could not prepare the project: {error}")):
+                if remote.get(key):
+                    self.activity.add(tr(text, error=str(remote[key])[:500]), "warn", h.project_id, h.task_id)
+            if isinstance(remote.get("stderr"), list):
+                h.stderr.extend(str(x)[:2000] for x in remote["stderr"][-80:])
+                stderr_text = "\n".join(h.stderr)[-3000:]
+            if remote.get("git_before"):
+                self.db.update("runs", h.run_id, git_before=str(remote["git_before"])[:64])
+        else:
+            try:
+                changes, git_after = await asyncio.to_thread(gitops.changes_since, h.path, h.snapshot)
+            except Exception:  # noqa: BLE001
+                log.exception("change detection failed for run %s", h.run_id)
+        if (remote is None and success and h.auto_commit and h.snapshot.get("git") and h.snapshot.get("clean")
                 and (changes or h.snapshot.get("inherited"))):
             body = f"Nightshift task #{h.task_id} · run #{h.run_id}\n\nCo-Authored-By: Claude <noreply@anthropic.com>"
             new_head, error = await asyncio.to_thread(gitops.commit_all, h.path, h.title, body)
@@ -1003,9 +1320,9 @@ class Scheduler:
                 return {"next_prompt": h.prompt, "next_kind": h.kind}
             return {"session_id": None, "next_prompt": None, "next_kind": None}
 
-        auth_failed = (not success and h.stop_mode is None
+        auth_failed = (not success and h.stop_mode is None and not device_lost
                        and claude_cli.looks_like_auth_error(result_text, api_error, stderr_text))
-        limit_hit = (not success and h.stop_mode is None and not auth_failed and (
+        limit_hit = (not success and h.stop_mode is None and not auth_failed and not device_lost and (
             h.rejected_until is not None or res.get("api_error_status") == 429
             or (is_error and claude_cli.looks_like_limit(result_text, api_error))))
 
@@ -1047,6 +1364,27 @@ class Scheduler:
                 notify = ("question", "❓ " + tr("{project}: “{title}” — your answer is needed", project=h.project_name, title=h.title) + extra)
             else:
                 notify = ("done", "✅ " + tr("{project}: “{title}” is done", project=h.project_name, title=h.title) + extra)
+        elif device_lost and h.stop_mode != "user":
+            run_status = "interrupted"
+            error_text = tr("The device “{name}” went offline: {reason}", name=h.device_name, reason=remote.get("lost"))
+            fields.update(status="queued", wait_reason=tr("The device “{name}” went offline: the task goes on when it is back",
+                                                          name=h.device_name), **requeue_fields())
+            notify = ("paused", "📴 " + tr("{project}: “{title}” — the device “{name}” went offline; the task goes on when it is back",
+                                          project=h.project_name, title=h.title, name=h.device_name))
+        elif remote is not None and remote.get("prepare_error") and not res:
+            run_status = "error"
+            error_text = tr("The device “{name}” could not prepare the project: {error}", name=h.device_name,
+                            error=str(remote["prepare_error"])[:1500])
+            fields.update(status="failed", last_error=error_text, wait_reason=None, **requeue_fields())
+            notify = ("failed", "❌ " + tr("{project}: “{title}” — error: {error}", project=h.project_name, title=h.title,
+                                          error=error_text[:300]))
+        elif auth_failed and h.device_id:
+            run_status = "error"
+            error_text = tr("Claude on the device “{name}” can't sign in to the account: run claude auth login there",
+                            name=h.device_name) + "\n" + (result_text or api_error or stderr_text)[:1500]
+            fields.update(status="failed", last_error=error_text, wait_reason=None, **requeue_fields())
+            notify = ("failed", "🔑 " + tr("{project}: “{title}” — {error}", project=h.project_name, title=h.title,
+                                          error=error_text.splitlines()[0]))
         elif auth_failed:
             run_status = "error"
             error_text = (result_text or api_error or stderr_text)[:2000]
@@ -1104,7 +1442,7 @@ class Scheduler:
                  "interrupted": "Task “{title}” is paused until Nightshift restarts" if h.stop_mode == "shutdown"
                  else "Task “{title}” was interrupted"}[run_status]
         self.activity.add(tr(ended, title=h.title), level, h.project_id, h.task_id)
-        if h.oom_kills:
+        if h.oom_kills and h.device_id is None:
             limit = tr(" (the tasks' memory limit is {n} MB)", n=self.cgroups.limit // cgroups.MB) if self.cgroups.limit else ""
             self.activity.add(tr("“{title}”: the kernel stopped processes because memory ran short: {n}{limit}. "
                                  "The server and Nightshift went on working.", title=h.title, n=h.oom_kills, limit=limit),

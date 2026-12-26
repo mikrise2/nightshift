@@ -1020,6 +1020,80 @@ RU: dict[str, str] = {
         "❌ ошибка",
     "🕒 in the queue":
         "🕒 в очереди",
+    "a removed device":
+        "удалённое устройство",
+    "Give the device a name (up to 60 characters)":
+        "Дайте устройству имя (до 60 символов)",
+    "Device “{name}” added":
+        "Устройство «{name}» добавлено",
+    "Device “{name}”: a new token; the old one no longer works":
+        "Устройство «{name}»: новый токен, старый больше не работает",
+    "Device “{name}” removed":
+        "Устройство «{name}» удалено",
+    "Project “{name}”: the environment for devices was changed":
+        "Проект «{name}»: изменено окружение для устройств",
+    "Device not found":
+        "Устройство не найдено",
+    "A task is running on the device: stop it first":
+        "На устройстве выполняется задача: сначала остановите её",
+    "The device was removed: choose where to run the task":
+        "Устройство удалено: выберите, где выполнять задачу",
+    "The text has a zero byte":
+        "В тексте есть нулевой байт",
+    "Unknown device token: add the device again in Nightshift (Settings → Devices)":
+        "Неизвестный токен устройства: добавьте устройство заново в Nightshift (Настройки → Устройства)",
+    "Too big":
+        "Слишком большой файл",
+    "The session doesn't belong to this run":
+        "Сессия не относится к этому запуску",
+    "The task is running: where it runs can be changed after it stops":
+        "Задача выполняется: где её выполнять, можно поменять после остановки",
+    "Could not store the session: {error}":
+        "Не удалось сохранить сессию: {error}",
+    "The folder on devices must be a plain folder name (letters, digits, . _ -)":
+        "Папка на устройствах — это просто имя папки (буквы, цифры, . _ -)",
+    "device_git_url: a git address without spaces is needed":
+        "device_git_url: нужен git-адрес без пробелов",
+    "env_file: a file name inside the project is needed, like .env or config/.env":
+        "env_file: нужно имя файла внутри проекта, например .env или config/.env",
+    "Task “{title}” not started: {reason}":
+        "Задача «{title}» не запущена: {reason}",
+    " on the device “{name}”":
+        " на устройстве «{name}»",
+    "the device was removed: choose where to run the task":
+        "устройство удалено: выберите, где выполнять задачу",
+    "waits for the device “{name}” to come online":
+        "ждёт, когда устройство «{name}» будет в сети",
+    "the device “{name}” is busy with another task":
+        "устройство «{name}» занято другой задачей",
+    "{project}: “{title}” not started — {reason}":
+        "{project}: «{title}» не запущена — {reason}",
+    "no folder {path}":
+        "нет папки {path}",
+    "The device chosen for the task was removed: choose where to run it":
+        "Устройство, выбранное для задачи, удалено: выберите, где её выполнять",
+    "the device was removed":
+        "устройство удалено",
+    "the device stopped answering":
+        "устройство перестало отвечать",
+    "The device “{name}” went offline: {reason}":
+        "Устройство «{name}» пропало из сети: {reason}",
+    "the agent on the device was restarted":
+        "агент на устройстве перезапустился",
+    "The device “{name}” could not prepare the project: {error}":
+        "Устройство «{name}» не смогло подготовить проект: {error}",
+    "The device “{name}” went offline: the task goes on when it is back":
+        "Устройство «{name}» пропало из сети: задача продолжится, когда оно вернётся",
+    "{project}: “{title}” — the device “{name}” went offline; the task goes on when it is back":
+        "{project}: «{title}» — устройство «{name}» пропало из сети; задача продолжится, когда оно вернётся",
+    "Claude on the device “{name}” can't sign in to the account: run claude auth login there":
+        "Claude на устройстве «{name}» не может войти в аккаунт: выполните там claude auth login",
+    "{project}: “{title}” — {error}":
+        "{project}: «{title}» — {error}",
+    "Push after the task failed: {error}":
+        "Push после задачи не удался: {error}",
+    "The device could not prepare the project: {error}":
+        "Устройство не смогло подготовить проект: {error}",
 }
 
 # Words with Russian plural forms for i18n.plural(): the English singular -> (one, few, many).

@@ -580,6 +580,18 @@ async function refreshProjects() {
 }
 const refreshProjectsSoon = debounce(refreshProjects, 800);
 
+/* Computers that run tasks with the Nightshift agent (Settings → Devices). */
+async function refreshDevices() {
+  try { S.devices = (await api('/api/devices')).devices; call('onDevices', S.devices); } catch (_) { /* ignore */ }
+}
+const refreshDevicesSoon = debounce(refreshDevices, 500);
+const deviceName = id => ((S.devices || []).find(d => d.id === id) || {}).name || tr('a removed device');
+/** Options for “where to run”: the server and every device; value '0' is the server. */
+function deviceChoices() {
+  return [['0', tr('Server')], ...(S.devices || []).map(d => [String(d.id), `💻 ${d.name}${d.online ? '' : tr(' (offline)')}`])];
+}
+const deviceBadge = name => h('span', { class: 'badge', title: tr('Runs on this device') }, '💻 ', name);
+
 function call(name, data) {
   const view = S.view;
   if (view && typeof view[name] === 'function') {
@@ -605,6 +617,7 @@ function connectSSE() {
   on('project', d => { call('onProject', d); refreshProjectsSoon(); });
   on('remote', d => { S.remote = d; call('onRemote', d); });
   on('cloud', d => call('onCloud', d));
+  on('devices', () => refreshDevicesSoon());
   es.onerror = debounce(async () => {
     try { const me = await api('/api/me'); if (me.auth_enabled && !me.authenticated) showLogin(); } catch (_) { /* offline */ }
   }, 3000);
@@ -753,7 +766,7 @@ function DashboardView() {
         h('div', { class: 'row' }, h('span', { class: 'dot run' }), h('a', { class: 'grow ellipsis', href: `#/t/${r.task_id}` }, h('b', {}, r.title)),
           r.stopping ? h('span', { class: 'badge paused' }, tr('stopping')) : null,
           h('button', { class: 'small ghost', onclick: () => act(() => post(`/api/tasks/${r.task_id}/stop`), tr('Stopping…')) }, tr('■ Stop'))),
-        h('div', { class: 'tiny muted' }, `${r.project_name} · ${r.model || tr('default model')} · ${r.billing === 'api' ? tr('API credits') : tr('subscription')} · `, rel(r.started, tr('started '))),
+        h('div', { class: 'tiny muted' }, `${r.project_name}${r.device_name ? ` · 💻 ${r.device_name}` : ''} · ${r.model || tr('default model')} · ${r.billing === 'api' ? tr('API credits') : tr('subscription')} · `, rel(r.started, tr('started '))),
         logBox));
     }
   }
@@ -1008,7 +1021,7 @@ function QueueView() {
       return h('div', { class: 'item' }, statusBadge(i.status),
         h('div', { class: 'grow', style: 'min-width:0' },
           h('a', { href: `#/t/${i.id}`, class: 'ellipsis', style: 'display:block;font-weight:560' }, i.title),
-          h('div', { class: 'tiny muted ellipsis' }, h('a', { href: `#/p/${i.project_id}` }, i.project_name), ' · ', i.model || tr('default model'),
+          h('div', { class: 'tiny muted ellipsis' }, h('a', { href: `#/p/${i.project_id}` }, i.project_name), i.device_id ? ` · 💻 ${i.device_name || deviceName(i.device_id)}` : '', ' · ', i.model || tr('default model'),
             i.next_kind === 'resume' ? tr(' · continuation') : i.next_kind === 'followup' ? tr(' · follow-up') : '', note ? [' · ', note] : '')),
         i.forced ? forcedBadge() : null,
         i.priority > 0 ? h('span', { class: 'badge warn' }, tr('high')) : i.priority < 0 ? h('span', { class: 'badge' }, tr('low')) : null,
@@ -1173,11 +1186,12 @@ function taskForm(project, onCreated) {
   const effort = select(EFFORTS, '');
   const runAfter = h('input', { type: 'datetime-local' });
   const depends = h('select', {}, h('option', { value: '' }, tr('None')));
+  const where = select(deviceChoices(), String((project.config || {}).device_id || 0));
   const submit = h('button', { class: 'primary', type: 'submit' }, tr('Add'));
   queue.addEventListener('change', () => store('queueNew', queue.checked ? '1' : '0'));
   kind.addEventListener('change', () => {
     const manual = kind.value === 'manual';
-    [model, effort, priority, queue].forEach(c => { c.disabled = manual; });
+    [model, effort, priority, queue, where].forEach(c => { c.disabled = manual; });
   });
   const advanced = h('details', {
     ontoggle: async () => {
@@ -1195,6 +1209,7 @@ function taskForm(project, onCreated) {
       if (!prompt.value.trim() && !title.value.trim()) { toast(tr('Describe the task'), 'err'); return; }
       const toQueue = queue.checked && kind.value === 'claude';
       const bodyData = { title: title.value, prompt: prompt.value, kind: kind.value, model: model.value, priority: Number(priority.value), effort: effort.value, queue: toQueue };
+      if ((S.devices || []).length) bodyData.device_id = Number(where.value);
       if (runAfter.value) bodyData.run_after = new Date(runAfter.value).toISOString();
       if (depends.value) bodyData.depends_on = Number(depends.value);
       submit.disabled = true;
@@ -1212,6 +1227,7 @@ function taskForm(project, onCreated) {
   h('div', { class: 'row wrap', style: 'align-items:flex-end' },
     h('div', { style: 'width:130px' }, field(tr('Type'), kind)), h('div', { style: 'width:150px' }, field(tr('Model'), model)),
     h('div', { style: 'width:130px' }, field(tr('Priority'), priority)),
+    (S.devices || []).length ? h('div', { style: 'width:170px' }, field(tr('Where'), where)) : null,
     h('label', { class: 'check', style: 'padding-bottom:9px' }, queue, tr('Queue right away')), h('span', { class: 'spacer' }), submit),
   advanced);
   prompt.addEventListener('keydown', e => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) form.requestSubmit(); });
@@ -1230,6 +1246,7 @@ function taskRow(t, reload) {
   if (t.priority > 0) meta.push(h('span', { class: 'badge warn' }, tr('high')));
   if (t.priority < 0) meta.push(h('span', { class: 'badge' }, tr('low')));
   if (t.forced) meta.push(forcedBadge());
+  if (t.device_id) meta.push(deviceBadge(t.device_name || deviceName(t.device_id)));
   if (t.model) meta.push(h('span', {}, t.model));
   if (t.cost_usd) meta.push(h('span', {}, fmtMoney(t.cost_usd)));
   if (t.status === 'paused') meta.push(h('span', {}, t.wait_reason || tr('waiting for the limit'), t.resume_after ? [tr(' · resuming '), rel(t.resume_after)] : ''));
@@ -1822,6 +1839,11 @@ function ProjectSettings(project, _params, reloadProject) {
   const deployCmd = h('input', { type: 'text', class: 'mono', value: c.deploy_cmd || '', placeholder: 'python3 -m pytest -q && bash deploy/self-update.sh' });
   const deployTimeout = h('input', { type: 'number', min: 1, max: 600, value: c.deploy_timeout_min || 30 });
   const deployClean = h('input', { type: 'checkbox', checked: c.deploy_require_clean !== false });
+  const deviceSel = select(deviceChoices(), String(c.device_id || 0));
+  const deviceFolder = h('input', { type: 'text', class: 'mono', value: c.device_folder || '', placeholder: project.name.replace(/[^A-Za-z0-9._-]+/g, '-').replace(/^[-.]+|[-.]+$/g, '') || 'project' });
+  const deviceGit = h('input', { type: 'text', class: 'mono', value: c.device_git_url || '', placeholder: 'git@github.com:me/my-game.git' });
+  const devicePush = h('input', { type: 'checkbox', checked: c.device_push !== false });
+  const envFile = h('input', { type: 'text', class: 'mono', value: c.env_file || '.env' });
   const serverNotes = h('textarea', { rows: 6, value: c.server_notes, placeholder: tr('Where production lives, what runs it, how a new version is rolled out, where the backups are, what must not be touched.') });
   const save = h('button', { class: 'primary', type: 'submit' }, tr('Save'));
 
@@ -1839,6 +1861,8 @@ function ProjectSettings(project, _params, reloadProject) {
           push_tags: pushTags.checked, artifacts_dir: artifactsDir.value.trim(), health_url: healthUrl.value, health_cmd: healthCmd.value,
           services: services.value, links: links.value, server_notes: serverNotes.value,
           deploy_cmd: deployCmd.value.trim(), deploy_timeout_min: Number(deployTimeout.value || 30), deploy_require_clean: deployClean.checked,
+          device_id: Number(deviceSel.value), device_folder: deviceFolder.value.trim(), device_git_url: deviceGit.value.trim(),
+          device_push: devicePush.checked, env_file: envFile.value.trim(),
         },
       }), tr('Saved'));
       save.disabled = false;
@@ -1869,6 +1893,17 @@ function ProjectSettings(project, _params, reloadProject) {
       field(tr('Artifacts folder'), artifactsDir, tr('Opens first on the “Artifacts” tab')),
       h('div', { class: 'wide' }, field(tr('Links'), links, tr('“Title | address”, one per line: site, admin panel, repository, store'))),
       h('div', { class: 'wide' }, field(tr('How the project runs on the server'), serverNotes, tr('Markdown. Shown on the “Status” tab; Claude can update it from a description'))))),
+  h('div', { class: 'card' }, h('h2', { style: 'margin-bottom:14px' }, tr('Devices')),
+    h('div', { class: 'small muted', style: 'margin-bottom:12px' }, (S.devices || []).length
+      ? tr('A device works in its projects folder: the project is in a subfolder there, cloned from git on first use. After a successful task the device commits and pushes, so the next task can run anywhere.')
+      : [tr('No devices yet: '), h('a', { class: 'link', href: '#/settings' }, tr('add one in Settings → Devices')), '.']),
+    h('div', { class: 'form-grid' },
+      field(tr('Where new tasks run'), deviceSel, tr('Each task can be moved to another device or the server')),
+      field(tr('Folder on devices'), deviceFolder, tr('Inside the device\'s projects folder')),
+      h('div', { class: 'wide' }, field(tr('Git address for devices'), deviceGit, tr('Empty: origin of the server folder. A device without a copy clones it from here'))),
+      field(tr('Environment file'), envFile, tr('Where the environment below is written on devices'))),
+    h('div', { class: 'col', style: 'margin-top:14px;gap:8px' },
+      h('label', { class: 'check' }, devicePush, tr('Push the commit after a task on a device')))),
   h('div', { class: 'card' }, h('h2', { style: 'margin-bottom:14px' }, tr('Deploy')),
     h('div', { class: 'form-grid' },
       h('div', { class: 'wide' }, field(tr('Deploy command'), deployCmd, tr('Runs in the project folder as the Nightshift user when you press “🚀 Deploy”. Empty: no button'))),
@@ -1912,12 +1947,38 @@ function ProjectSettings(project, _params, reloadProject) {
   remoteBox.addEventListener('change', () => { remoteDirty = true; });
   fill(remoteBox, remoteCard(project, () => refreshExtras(true)));
   fill(cloudBox, cloudCard(project, () => refreshExtras(true)));
+  const envBox = envCard(project);
   return {
-    el: h('div', { class: 'col', style: 'gap:16px' }, autoBox, remoteBox, cloudBox, form),
+    el: h('div', { class: 'col', style: 'gap:16px' }, autoBox, remoteBox, cloudBox, form, envBox),
     onRemote: debounce(() => refreshExtras(false), 500),
     onProject: debounce(refreshAuto, 500),
     onTask: debounce(refreshAuto, 800),
   };
+}
+
+/* The project's environment (.env) kept on the server and written on devices before every task. */
+function envCard(project) {
+  const box = h('div', { class: 'card col' });
+  const text = h('textarea', { class: 'mono', rows: 6, spellcheck: false, autocomplete: 'off', placeholder: 'API_KEY=…\nDATABASE_URL=…' });
+  const save = h('button', { class: 'primary small', type: 'submit' }, tr('Save the environment'));
+  const show = h('button', { type: 'button', class: 'small', onclick: async () => {
+    const d = await api(`/api/projects/${project.id}/env`).catch(() => null);
+    if (!d) return;
+    text.value = d.text;
+    form.classList.remove('hidden');
+    show.classList.add('hidden');
+  } }, project.env_lines ? tr('Show and edit') : tr('Set'));
+  const form = h('form', { class: 'col hidden', onsubmit: async e => {
+    e.preventDefault();
+    save.disabled = true;
+    await act(() => api(`/api/projects/${project.id}/env`, { method: 'PUT', body: { text: text.value } }), tr('Saved'));
+    save.disabled = false;
+  } }, text, h('div', { class: 'row' }, h('span', { class: 'spacer' }), save));
+  fill(box, h('div', { class: 'card-head', style: 'margin-bottom:0' }, h('h2', {}, tr('Environment for devices')),
+    h('span', { class: 'badge' }, project.env_lines ? tr('{n} lines', { n: project.env_lines }) : tr('empty'))),
+  h('div', { class: 'small muted' }, tr('Kept on the server, not in git. Before every task on a device it is written to the project\'s environment file there (and added to .git/info/exclude), so a new computer needs no setup.')),
+  h('div', { class: 'row' }, show), form);
+  return box;
 }
 
 const AUTOCONFIG_LABELS = {
@@ -2060,11 +2121,15 @@ function TaskView(id) {
     const kind = select([['claude', 'Claude'], ['manual', tr('By hand')]], t.kind);
     const local = t.run_after ? new Date(new Date(t.run_after).getTime() - new Date().getTimezoneOffset() * 60000).toISOString().slice(0, 16) : '';
     const runAfter = h('input', { type: 'datetime-local', value: local });
+    const where = select(deviceChoices(), String(t.device_id || 0), { disabled: t.status === 'running' });
+    if (t.device_id && !(S.devices || []).some(d => d.id === t.device_id)) add(where, h('option', { value: String(t.device_id), selected: true }, `💻 ${t.device_name || deviceName(t.device_id)}`));
+    const device = data.device;
     return h('form', {
       class: 'card col',
       onsubmit: async e => {
         e.preventDefault();
         const body = { model: model.value.trim(), effort: effort.value, priority: Number(priority.value), kind: kind.value };
+        if (t.status !== 'running' && Number(where.value) !== (t.device_id || 0)) body.device_id = Number(where.value);
         if (runAfter.value) body.run_after = new Date(runAfter.value).toISOString(); else body.clear_run_after = true;
         if (await act(() => patch(`/api/tasks/${id}`, body), tr('Saved'))) load();
       },
@@ -2072,7 +2137,10 @@ function TaskView(id) {
     h('h3', {}, tr('Parameters')),
     h('datalist', { id: 'ns-models-t' }, MODELS.slice(1).map(([v]) => h('option', { value: v }))),
     h('div', { class: 'form-grid', style: 'grid-template-columns:1fr 1fr' }, field(tr('Type'), kind), field(tr('Priority'), priority), field(tr('Model'), model), field('Effort', effort),
-      h('div', { class: 'wide' }, field(tr('Not before'), runAfter))),
+      h('div', { class: 'wide' }, field(tr('Not before'), runAfter)),
+      (S.devices || []).length || t.device_id ? h('div', { class: 'wide' }, field(tr('Where to run'), where,
+        device ? [h('span', { class: `dot ${device.online ? 'ok' : ''}` }), ' ', device.online ? tr('online') : tr('offline'),
+          device.root ? ` · ${device.root}` : ''] : tr('Devices are added in Settings → Devices'))) : null),
     data.dependency ? h('div', { class: 'small muted' }, tr('Starts after '), h('a', { class: 'link', href: `#/t/${data.dependency.id}` }, `#${data.dependency.id} ${data.dependency.title}`), ` (${(TASK_STATUS[data.dependency.status] || [''])[0].toLowerCase()})`) : null,
     h('dl', { class: 'kv small' },
       h('dt', {}, tr('Created')), h('dd', {}, fmtTime(t.created_at)),
@@ -2130,6 +2198,7 @@ function TaskView(id) {
       run.cost_usd !== null && run.cost_usd !== undefined ? tr('{v0} (estimate)', { v0: fmtMoney(run.cost_usd) }) : null,
       run.week_delta !== null && run.week_delta !== undefined ? tr('week +{week_delta}%', { week_delta: run.week_delta }) : null,
       run.model || null,
+      run.device_name ? `💻 ${run.device_name}` : null,
       run.billing === 'api' ? tr('API credits') : tr('subscription'),
     ].filter(Boolean).join(' · ');
     const changes = run.changes || [];
@@ -2244,7 +2313,10 @@ function newSessionForm(defaultProjectId, onCloudQueued) {
   const initial = String(defaultProjectId || store('sessions.newProject') || projects[0].id);
   const projectSel = select(projects.map(p => [String(p.id), p.name]), projects.some(p => String(p.id) === initial) ? initial : String(projects[0].id),
     { disabled: Boolean(defaultProjectId) });
-  const where = select([['server', tr('On the server: here, in Nightshift')], ['cloud', tr('In the Claude cloud: claude.ai/code')]], store('sessions.where') || 'server');
+  const whereOptions = [['server', tr('On the server: here, in Nightshift')], ...(S.devices || []).map(d => [`device:${d.id}`, `💻 ${d.name}${d.online ? '' : tr(' (offline)')}`]),
+    ['cloud', tr('In the Claude cloud: claude.ai/code')]];
+  const savedWhere = store('sessions.where') || 'server';
+  const where = select(whereOptions, whereOptions.some(([v]) => v === savedWhere) ? savedWhere : 'server');
   const prompt = h('textarea', { rows: 5, placeholder: tr('What is needed? For example: “Find out why the tests fail and fix it”.  Ctrl+Enter sends') });
   const title = h('input', { type: 'text', placeholder: tr('Title (optional)') });
   const model = select(MODELS, '');
@@ -2266,6 +2338,8 @@ function newSessionForm(defaultProjectId, onCloudQueued) {
     } else if (cloud) {
       fill(hint, tr('Claude starts the session in its cloud: it appears in claude.ai/code and in the phone app. '),
         tr('If the limits don\'t allow it now, it is sent when they do.'));
+    } else if (where.value.startsWith('device:')) {
+      fill(hint, tr('Claude works in the project folder on the device “{name}”. The session starts without the queue when the device is online and the limits allow.', { name: deviceName(Number(where.value.slice(7))) }));
     } else {
       fill(hint, tr('Claude works in the project folder on this server. The session starts without the queue, but only if the limits allow (the weekly threshold is '),
         `${(S.status && S.status.usage && S.status.usage.caps.weekly) || 90}%).`);
@@ -2284,9 +2358,11 @@ function newSessionForm(defaultProjectId, onCloudQueued) {
       store('sessions.newProject', projectSel.value);
       store('sessions.where', where.value);
       submit.disabled = true;
+      const onDevice = where.value.startsWith('device:');
       const r = await act(() => post('/api/sessions', {
-        project_id: Number(projectSel.value), prompt: prompt.value, title: title.value, where: where.value,
+        project_id: Number(projectSel.value), prompt: prompt.value, title: title.value, where: onDevice ? 'server' : where.value,
         model: model.value, effort: effort.value, attachments: where.value === 'cloud' ? [] : files.ids(),
+        device_id: onDevice ? Number(where.value.slice(7)) : 0,
       }));
       submit.disabled = false;
       if (!r) return;
@@ -3122,9 +3198,91 @@ function telegramCard() {
   return { el, load, destroy: () => { closed = true; clearTimeout(timer); } };
 }
 
+/* Devices: a laptop or a desktop runs tasks with the Nightshift agent; it connects with a token. */
+function copyBlock(text) {
+  const btn = h('button', { type: 'button', class: 'small', onclick: async () => {
+    try { await navigator.clipboard.writeText(text); toast(tr('Copied'), 'ok'); } catch (_) { toast(tr('Select the text and copy it by hand')); }
+  } }, tr('Copy'));
+  return h('div', { class: 'col', style: 'gap:6px' }, h('pre', { class: 'code wrap mono small' }, text), h('div', { class: 'row' }, h('span', { class: 'spacer' }), btn));
+}
+
+function agentCommands(token) {
+  const server = location.origin;
+  const unix = `mkdir -p ~/.nightshift && curl -fsSL -H "Authorization: Bearer ${token}" ${server}/api/agent/download -o ~/.nightshift/nightshift-agent.pyz && python3 ~/.nightshift/nightshift-agent.pyz connect --server ${server} --token ${token} --dir ~/nightshift --service`;
+  const win = `mkdir -Force $HOME\\.nightshift | Out-Null; curl.exe -fsSL -H "Authorization: Bearer ${token}" ${server}/api/agent/download -o $HOME\\.nightshift\\nightshift-agent.pyz; python $HOME\\.nightshift\\nightshift-agent.pyz connect --server ${server} --token ${token} --dir $HOME\\nightshift`;
+  const local = /^https?:\/\/(localhost|127\.|\[::1\])/.test(server);
+  return h('div', { class: 'col', style: 'gap:10px' },
+    h('div', { class: 'callout warn small' }, tr('The token is shown only now. Keep it secret: whoever has it can run tasks on this device through your Nightshift.')),
+    local ? h('div', { class: 'callout info small' }, tr('This page is open through localhost (an SSH tunnel?): the device needs an address it can reach, usually the HTTPS address of Nightshift. Put it instead of {server} in the commands.', { server })) : null,
+    h('div', { class: 'small' }, tr('macOS or Linux, in a terminal of the device (Python 3.9+, git and Claude Code signed in with claude auth login are needed):')),
+    copyBlock(unix),
+    h('div', { class: 'tiny faint' }, tr('--service starts the agent with the computer (launchd on macOS, systemd on Linux). Without it the agent runs in this terminal until Ctrl+C. Projects go into ~/nightshift: change --dir if you like.')),
+    h('div', { class: 'small' }, tr('Windows, in PowerShell:')),
+    copyBlock(win));
+}
+
+function devicesCard() {
+  const el = h('div', { class: 'card col' });
+  const created = h('div');
+  let shownToken = null;
+
+  function deviceItem(d) {
+    const status = d.online ? h('span', { class: 'badge done' }, tr('online')) : h('span', { class: 'badge' }, tr('offline'));
+    const tokenBox = h('div');
+    return h('div', { class: 'item', style: 'align-items:flex-start' },
+      h('span', { class: `dot ${d.online ? 'ok' : ''}`, style: 'margin-top:6px' }),
+      h('div', { class: 'grow', style: 'min-width:0' },
+        h('div', { class: 'row wrap', style: 'gap:6px' }, h('b', {}, '💻 ', d.name), status,
+          d.outdated ? h('span', { class: 'badge warn', title: tr('It updates itself between tasks') }, tr('agent {v}', { v: d.agent_version })) : null,
+          d.running ? h('a', { class: 'badge running', href: `#/t/${d.running.task_id}` }, d.running.title) : null),
+        h('div', { class: 'tiny muted', style: 'overflow-wrap:anywhere' },
+          [d.platform, d.info && d.info.hostname, d.root ? tr('projects in {root}', { root: d.root }) : null, d.claude_version ? `Claude Code ${d.claude_version}` : null].filter(Boolean).join(' · ') || tr('not connected yet'),
+          d.last_seen ? [' · ', rel(d.last_seen, tr('seen '))] : ''),
+        tokenBox),
+      h('div', { class: 'row', style: 'gap:2px' },
+        iconBtn('✎', tr('Rename'), async () => { const name = prompt(tr('Device name'), d.name); return name && name.trim() ? patch(`/api/devices/${d.id}`, { name: name.trim() }) : null; }, load),
+        h('button', { class: 'small ghost', title: tr('A new token and the connection command; the old token stops working'), onclick: async () => {
+          if (!confirm(tr('Make a new token for “{name}”? The agent with the old one is disconnected.', { name: d.name }))) return;
+          const r = await act(() => post(`/api/devices/${d.id}/token`));
+          if (r) fill(tokenBox, h('div', { style: 'margin-top:10px' }, agentCommands(r.token)));
+        } }, tr('New token')),
+        iconBtn('✕', tr('Remove'), async () => (confirm(tr('Remove the device “{name}”? Its queued tasks leave the queue, the files on it stay.', { name: d.name })) ? del(`/api/devices/${d.id}`) : null), load, 'danger')));
+  }
+
+  function render(list) {
+    const name = h('input', { type: 'text', placeholder: tr('For example: MacBook') });
+    const addBtn = h('button', { class: 'primary small', type: 'submit' }, tr('Add a device'));
+    fill(el,
+      h('div', { class: 'card-head', style: 'margin-bottom:0' }, h('h2', {}, tr('Devices'))),
+      h('div', { class: 'small muted' }, tr('Your computers can run tasks too: a big project (a Godot game, for example) lives and runs on the laptop, while the tasks, the logs and the results are here. Choose where a task runs in the task itself or as the project default. The .env, the Claude sessions and the material from claude.ai are kept on the server, so another computer works with just its token.')),
+      list.length ? h('div', { class: 'list' }, list.map(deviceItem)) : null,
+      h('form', { class: 'row wrap', onsubmit: async e => {
+        e.preventDefault();
+        if (!name.value.trim()) { name.focus(); return; }
+        addBtn.disabled = true;
+        const r = await act(() => post('/api/devices', { name: name.value.trim() }), tr('Device added'));
+        addBtn.disabled = false;
+        if (!r) return;
+        shownToken = r.token;
+        name.value = '';
+        await load();
+      } }, h('div', { class: 'grow', style: 'min-width:200px' }, name), addBtn),
+      created);
+    if (shownToken) fill(created, h('div', { style: 'margin-top:4px' }, h('h3', {}, tr('Connect the device')), agentCommands(shownToken)));
+  }
+
+  async function load() {
+    await refreshDevices();
+    render(S.devices || []);
+  }
+
+  return { el, load, onDevices: list => { if (!el.contains(document.activeElement)) render(list); } };
+}
+
 function SettingsView() {
   const el = h('div', {}, loading());
   const telegram = telegramCard();
+  const devicesBox = devicesCard();
   let initial = null;
   const controls = {};
 
@@ -3174,6 +3332,7 @@ function SettingsView() {
     fill(el, 
       h('div', { class: 'page-head' }, h('div', { class: 'grow' }, h('h1', {}, tr('Settings')), h('div', { class: 'sub' }, tr('General queue rules. Project settings are on the project\'s “Settings” tab.')))),
       h('div', { style: 'margin-bottom:16px' }, telegram.el),
+      h('div', { style: 'margin-bottom:16px' }, devicesBox.el),
       h('form', {
         class: 'col', style: 'gap:16px',
         onsubmit: async e => {
@@ -3200,9 +3359,10 @@ function SettingsView() {
         h('button', { type: 'button', class: 'ghost', onclick: async () => { await post('/api/logout'); location.reload(); } }, tr('Sign out')),
         h('span', { class: 'spacer' }), save)));
     telegram.load();
+    devicesBox.load();
   }
 
-  return { el, load, destroy: telegram.destroy };
+  return { el, load, destroy: telegram.destroy, onDevices: devicesBox.onDevices };
 }
 
 /* ================================================================ login & boot */
@@ -3243,7 +3403,7 @@ async function boot() {
   if (S.me.auth_enabled && !S.me.authenticated) { showLogin(); return; }
   shell();
   connectSSE();
-  await Promise.all([refreshStatus(), refreshProjects()]);
+  await Promise.all([refreshStatus(), refreshProjects(), refreshDevices()]);
   route();
 }
 
