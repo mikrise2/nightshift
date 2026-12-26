@@ -252,22 +252,61 @@ def _clone_once(url: str, dest: str | Path) -> str | None:
     return None if res.returncode == 0 else res.stderr.strip()[:1000]
 
 
+_DENIED_ERRORS = ("repository not found", "could not read from remote repository", "permission denied",
+                  "access denied", "does not appear to be a git repository")
+_SSH_REPO = re.compile(r"^(?:ssh://)?git@([\w.-]+)[:/](.+)$")
+
+
+def ssh_aliases(host: str, config: Path | None = None) -> list[str]:
+    """Host aliases from ~/.ssh/config that point at this host: GitHub gives a deploy key to one repository
+    only, so each private repository gets its own key under its own alias (Host github-<name>)."""
+    path = config or Path.home() / ".ssh" / "config"
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return []
+    aliases: list[str] = []
+    names: list[str] = []
+    for line in lines:
+        parts = line.strip().split(None, 1)
+        if len(parts) < 2 or parts[0].startswith("#"):
+            continue
+        key, value = parts[0].lower(), parts[1].strip()
+        if key in ("host", "match"):
+            names = [n for n in value.split() if not any(c in n for c in "*?!")] if key == "host" else []
+        elif key == "hostname" and value.lower() == host.lower():
+            aliases += [n for n in names if n.lower() != host.lower() and n not in aliases]
+    return aliases
+
+
 def clone(url: str, dest: str | Path) -> str | None:
-    """Clone; an HTTPS address that asks for a login (a private repository: there is nobody to type it)
-    is tried once more over SSH with the server's key, and the error then says what to do."""
+    """Clone. Nobody can type a login, so when the address is refused other ways in are tried:
+    an HTTPS address of GitHub, GitLab or Bitbucket over SSH, and an SSH address through every Host alias
+    of ~/.ssh/config for that host (each with its own deploy key). The error then says what to do."""
+    url = url.strip()
     error = _clone_once(url, dest)
-    if not error or not any(marker in error.lower() for marker in _LOGIN_ERRORS):
-        return error
-    alt = ssh_url(url)
-    if not alt:
-        return tr("{error}. The repository asks for a login over HTTPS: it is private or the address is wrong. "
-                  "Use its SSH address and add this server's SSH key to the repository (Deploy keys)", error=error)
-    alt_error = _clone_once(alt, dest)
-    if not alt_error:
+    if not error:
         return None
-    return tr("the repository asks for a login over HTTPS: it is private or the address is wrong. "
-              "Over SSH ({ssh}) it did not work either: {error}. Add this server's SSH key to the repository's "
-              "Deploy keys and clone from {ssh}", ssh=alt, error=alt_error)
+    lowered = error.lower()
+    login = any(marker in lowered for marker in _LOGIN_ERRORS)
+    base = ssh_url(url) if login else url if any(marker in lowered for marker in _DENIED_ERRORS) else None
+    match = _SSH_REPO.match(base) if base else None
+    if not match:
+        if login:
+            return tr("{error}. The repository asks for a login over HTTPS: it is private or the address is wrong. "
+                      "Use its SSH address and add this server's SSH key to the repository (Deploy keys)", error=error)
+        return error
+    candidates = ([base] if base != url else []) + [f"{alias}:{match.group(2)}" for alias in ssh_aliases(match.group(1))]
+    last = error
+    for candidate in candidates:
+        last = _clone_once(candidate, dest)
+        if not last:
+            return None
+    tried = ", ".join(candidates) if candidates else url
+    return tr("{error}. This server's SSH keys have no access to the repository (tried: {tried}). Add a key to "
+              "its Deploy keys; GitHub gives one key to one repository only, so a new repository needs its own key "
+              "and a Host alias for it in ~/.ssh/config, then the address {alias}:{path}",
+              error=last, tried=tried, alias=f"github-{Path(match.group(2)).stem.lower()}", path=match.group(2))
 
 
 # --------------------------------------------------------------------- history & releases

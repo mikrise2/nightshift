@@ -796,8 +796,8 @@ RU: dict[str, str] = {
         "для Remote Control",
     "{error}. The repository asks for a login over HTTPS: it is private or the address is wrong. Use its SSH address and add this server's SSH key to the repository (Deploy keys)":
         "{error}. Репозиторий просит логин по HTTPS: он приватный или адрес неверный. Укажите его SSH-адрес и добавьте SSH-ключ этого сервера в репозиторий (Deploy keys)",
-    "the repository asks for a login over HTTPS: it is private or the address is wrong. Over SSH ({ssh}) it did not work either: {error}. Add this server's SSH key to the repository's Deploy keys and clone from {ssh}":
-        "репозиторий просит логин по HTTPS: он приватный или адрес неверный. По SSH ({ssh}) тоже не вышло: {error}. Добавьте SSH-ключ этого сервера в Deploy keys репозитория и клонируйте с {ssh}",
+    "{error}. This server's SSH keys have no access to the repository (tried: {tried}). Add a key to its Deploy keys; GitHub gives one key to one repository only, so a new repository needs its own key and a Host alias for it in ~/.ssh/config, then the address {alias}:{path}":
+        "{error}. У SSH-ключей этого сервера нет доступа к репозиторию (пробовали: {tried}). Добавьте ключ в его Deploy keys; GitHub даёт один ключ только одному репозиторию, поэтому новому репозиторию нужен свой ключ и Host-алиас для него в ~/.ssh/config, а адрес тогда {alias}:{path}",
     "git clone: timed out":
         "git clone: превышено время ожидания",
     "git fetch: exit code {code}":

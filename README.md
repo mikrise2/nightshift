@@ -195,9 +195,10 @@ Logs and the command line stay in English.
 
 1. **Projects → New project.** Give a name and a folder on the server. If the folder is empty,
    it can be cloned from git right away. The git box is needed for versions and auto-commits.
-   A private repository needs its SSH address (`git@github.com:user/repo.git`) and the server's SSH key in
-   its Deploy keys: nobody can type a login for HTTPS, so an HTTPS address of GitHub, GitLab or Bitbucket
-   that asks for one is retried over SSH.
+   A private repository needs an SSH key of the server in its Deploy keys. GitHub gives a deploy key to one
+   repository only, so each one gets its own key and a Host alias in `~/.ssh/config` (`Host github-<name>`,
+   `HostName github.com`, `IdentityFile ~/.ssh/<name>_ed25519`). Any address works then: nobody can type a
+   login, so an HTTPS address is retried over SSH, and a refused SSH address through every alias of its host.
 2. **Tasks.** Describe what to do the way you would write to Claude in a chat. Options:
    - "Queue right away": the task starts as soon as the limits allow;
    - the **"By hand"** type: a plain checklist item for yourself;

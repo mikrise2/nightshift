@@ -1,6 +1,7 @@
 """git clone of a private repository over HTTPS: retried over SSH, and the error says what to do."""
 from app import gitops
 
+DENIED = "ERROR: Repository not found.\nfatal: Could not read from remote repository."
 LOGIN = "fatal: could not read Username for 'https://github.com': terminal prompts disabled"
 
 
@@ -24,16 +25,52 @@ def _fake(monkeypatch, results):
 
 
 def test_login_error_retries_over_ssh(monkeypatch, tmp_path):
+    monkeypatch.setattr(gitops, "ssh_aliases", lambda host: [])
     calls = _fake(monkeypatch, {"https://github.com/me/repo": LOGIN, "git@github.com:me/repo.git": None})
     assert gitops.clone("https://github.com/me/repo", tmp_path / "r") is None
     assert calls == ["https://github.com/me/repo", "git@github.com:me/repo.git"]
 
 
-def test_both_fail_explains(monkeypatch, tmp_path):
-    _fake(monkeypatch, {"https://github.com/me/repo": LOGIN,
-                        "git@github.com:me/repo.git": "ERROR: Repository not found."})
-    error = gitops.clone("https://github.com/me/repo", tmp_path / "r")
-    assert "git@github.com:me/repo.git" in error and "Deploy keys" in error and "Repository not found" in error
+def test_ssh_aliases(tmp_path):
+    config = tmp_path / "config"
+    config.write_text("""# keys
+Host github-a
+  HostName github.com
+  IdentityFile ~/.ssh/a
+Host *.internal
+  HostName github.com
+Host gh-b other-b
+  hostname GitHub.com
+Host box
+  HostName 10.0.0.1
+""")
+    assert gitops.ssh_aliases("github.com", config) == ["github-a", "gh-b", "other-b"]
+    assert gitops.ssh_aliases("gitlab.com", config) == []
+    assert gitops.ssh_aliases("github.com", tmp_path / "missing") == []
+
+
+def test_denied_ssh_tries_aliases(monkeypatch, tmp_path):
+    monkeypatch.setattr(gitops, "ssh_aliases", lambda host: ["github-a", "github-b"])
+    calls = _fake(monkeypatch, {"git@github.com:me/repo.git": DENIED, "github-a:me/repo.git": DENIED,
+                                "github-b:me/repo.git": None})
+    assert gitops.clone("git@github.com:me/repo.git", tmp_path / "r") is None
+    assert calls == ["git@github.com:me/repo.git", "github-a:me/repo.git", "github-b:me/repo.git"]
+
+
+def test_https_login_then_aliases(monkeypatch, tmp_path):
+    monkeypatch.setattr(gitops, "ssh_aliases", lambda host: ["github-a"])
+    calls = _fake(monkeypatch, {"https://github.com/me/repo": LOGIN, "git@github.com:me/repo.git": DENIED,
+                                "github-a:me/repo.git": None})
+    assert gitops.clone("https://github.com/me/repo", tmp_path / "r") is None
+    assert calls[-1] == "github-a:me/repo.git"
+
+
+def test_all_denied_explains(monkeypatch, tmp_path):
+    monkeypatch.setattr(gitops, "ssh_aliases", lambda host: ["github-a"])
+    _fake(monkeypatch, {"git@github.com:me/Repo.git": DENIED, "github-a:me/Repo.git": DENIED})
+    error = gitops.clone("git@github.com:me/Repo.git", tmp_path / "r")
+    assert "Repository not found" in error and "Deploy keys" in error
+    assert "github-a:me/Repo.git" in error and "github-repo:me/Repo.git" in error
 
 
 def test_other_errors_untouched(monkeypatch, tmp_path):
