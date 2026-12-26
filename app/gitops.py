@@ -239,6 +239,30 @@ def ssh_url(url: str) -> str | None:
     return f"git@{match.group(1)}:{path}.git"
 
 
+def https_url(url: str) -> str | None:
+    """https://host/owner/repo.git for an SSH address of GitHub, GitLab or Bitbucket; None for anything else."""
+    match = _SSH_REPO.match(url.strip())
+    if not match or match.group(1).lower() not in ("github.com", "gitlab.com", "bitbucket.org"):
+        return None
+    return f"https://{match.group(1).lower()}/{match.group(2).removesuffix('.git')}.git"
+
+
+_SCP_REPO = re.compile(r"^(?:([\w.-]+)@)?([\w-]+):(?!/)(.+)$")
+
+
+def device_url(url: str) -> str:
+    """The address for another computer: a Host alias of this server's ~/.ssh/config (github-myapp:me/app.git)
+    means nothing there, so it becomes the real host (git@github.com:me/app.git)."""
+    url = url.strip()
+    match = _SCP_REPO.match(url)
+    if not match or "://" in url or match.group(2) == "localhost":
+        return url
+    real = ssh_hostname(match.group(2))
+    if real == match.group(2):
+        return url
+    return f"{match.group(1) or 'git'}@{real}:{match.group(3)}"
+
+
 def _clone_once(url: str, dest: str | Path) -> str | None:
     try:
         res = subprocess.run(
@@ -302,6 +326,9 @@ def clone(url: str, dest: str | Path) -> str | None:
         last = _clone_once(candidate, dest)
         if not last:
             return None
+    https = https_url(base)
+    if https and not url.startswith("https://") and not _clone_once(https, dest):
+        return None  # a laptop often has a GitHub login in its credential helper (macOS keychain), not an SSH key
     tried = ", ".join(candidates) if candidates else url
     return tr("{error}. This server's SSH keys have no access to the repository (tried: {tried}). Add a key to "
               "its Deploy keys; GitHub gives one key to one repository only, so a new repository needs its own key "

@@ -933,6 +933,8 @@ class Scheduler:
         if not git_url and Path(row["project_path"]).is_dir():
             out = await asyncio.to_thread(gitops.git, row["project_path"], "remote", "get-url", "origin", timeout=10)
             git_url = out.stdout.strip() if out.returncode == 0 else ""
+            if git_url:
+                git_url = await asyncio.to_thread(gitops.device_url, git_url)
         folder = pcfg["device_folder"].strip() or devices_mod.folder_slug(row["project_name"])
         run_id = self.db.insert(
             "runs", task_id=task_id, project_id=project_id, kind=kind, status="running", billing="subscription",

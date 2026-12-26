@@ -198,7 +198,9 @@ Logs and the command line stay in English.
    A private repository needs an SSH key of the server in its Deploy keys. GitHub gives a deploy key to one
    repository only, so each one gets its own key and a Host alias in `~/.ssh/config` (`Host github-<name>`,
    `HostName github.com`, `IdentityFile ~/.ssh/<name>_ed25519`). Any address works then: nobody can type a
-   login, so an HTTPS address is retried over SSH, and a refused SSH address through every alias of its host.
+   login, so an HTTPS address is retried over SSH, and a refused SSH address through every alias of its host
+   and then over HTTPS (a laptop's credential helper, such as the macOS keychain, may have the login).
+   A device gets the server's origin with the alias replaced by the real host (`git@github.com:…`).
 2. **Tasks.** Describe what to do the way you would write to Claude in a chat. Options:
    - "Queue right away": the task starts as soon as the limits allow;
    - the **"By hand"** type: a plain checklist item for yourself;
