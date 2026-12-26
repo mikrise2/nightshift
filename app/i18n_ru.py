@@ -794,6 +794,10 @@ RU: dict[str, str] = {
         "для Claude",
     "for Remote Control":
         "для Remote Control",
+    "{error}. The repository asks for a login over HTTPS: it is private or the address is wrong. Use its SSH address and add this server's SSH key to the repository (Deploy keys)":
+        "{error}. Репозиторий просит логин по HTTPS: он приватный или адрес неверный. Укажите его SSH-адрес и добавьте SSH-ключ этого сервера в репозиторий (Deploy keys)",
+    "the repository asks for a login over HTTPS: it is private or the address is wrong. Over SSH ({ssh}) it did not work either: {error}. Add this server's SSH key to the repository's Deploy keys and clone from {ssh}":
+        "репозиторий просит логин по HTTPS: он приватный или адрес неверный. По SSH ({ssh}) тоже не вышло: {error}. Добавьте SSH-ключ этого сервера в Deploy keys репозитория и клонируйте с {ssh}",
     "git clone: timed out":
         "git clone: превышено время ожидания",
     "git fetch: exit code {code}":

@@ -225,7 +225,21 @@ def init_repo(path: str | Path) -> str | None:
     return None if res.returncode == 0 else res.stderr.strip()[:500]
 
 
-def clone(url: str, dest: str | Path) -> str | None:
+_LOGIN_ERRORS = ("could not read username", "could not read password", "authentication failed",
+                 "terminal prompts disabled", "invalid username or password")
+_HTTPS_REPO = re.compile(r"^https://(?:[^@/]+@)?(github\.com|gitlab\.com|bitbucket\.org)/([\w.-]+(?:/[\w.-]+)+)/?$")
+
+
+def ssh_url(url: str) -> str | None:
+    """git@host:owner/repo.git for an HTTPS address of GitHub, GitLab or Bitbucket; None for anything else."""
+    match = _HTTPS_REPO.match(url.strip())
+    if not match:
+        return None
+    path = match.group(2).removesuffix(".git")
+    return f"git@{match.group(1)}:{path}.git"
+
+
+def _clone_once(url: str, dest: str | Path) -> str | None:
     try:
         res = subprocess.run(
             ["git", "clone", "--quiet", url, str(dest)], capture_output=True, text=True,
@@ -236,6 +250,24 @@ def clone(url: str, dest: str | Path) -> str | None:
     except subprocess.TimeoutExpired:
         return tr("git clone: timed out")
     return None if res.returncode == 0 else res.stderr.strip()[:1000]
+
+
+def clone(url: str, dest: str | Path) -> str | None:
+    """Clone; an HTTPS address that asks for a login (a private repository: there is nobody to type it)
+    is tried once more over SSH with the server's key, and the error then says what to do."""
+    error = _clone_once(url, dest)
+    if not error or not any(marker in error.lower() for marker in _LOGIN_ERRORS):
+        return error
+    alt = ssh_url(url)
+    if not alt:
+        return tr("{error}. The repository asks for a login over HTTPS: it is private or the address is wrong. "
+                  "Use its SSH address and add this server's SSH key to the repository (Deploy keys)", error=error)
+    alt_error = _clone_once(alt, dest)
+    if not alt_error:
+        return None
+    return tr("the repository asks for a login over HTTPS: it is private or the address is wrong. "
+              "Over SSH ({ssh}) it did not work either: {error}. Add this server's SSH key to the repository's "
+              "Deploy keys and clone from {ssh}", ssh=alt, error=alt_error)
 
 
 # --------------------------------------------------------------------- history & releases
