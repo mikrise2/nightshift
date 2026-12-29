@@ -751,7 +751,7 @@ class TelegramBot:
 
     def _wait_note(self) -> str:
         state = self.scheduler.state
-        if state.get("state") in ("waiting", "auth", "paused", "off_hours"):
+        if state.get("state") in ("waiting", "auth", "paused", "server_paused", "off_hours"):
             return "\n" + tr("The queue is waiting now: {reason}.", reason=state.get('reason'))
         return ""
 

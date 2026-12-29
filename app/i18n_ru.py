@@ -1162,6 +1162,19 @@ RU: dict[str, str] = {
     'Screen control is off for this device: turn it on in Settings → Devices': 'Управление экраном для этого устройства выключено: включите его в «Настройки → Устройства»',
     'The device “{name}” is offline now': 'Устройство «{name}» сейчас не в сети',
     "This task runs on the owner's computer, and you can see and control its screen with the tools mcp__nightshift-screen__* (screenshot, click, move_mouse, drag, scroll, type_text, key, wait). Use them when the task needs the graphical interface: to run and check an app or a game you build, to look at how something is drawn, to use a program that has no command line. Take a screenshot first and after each action; coordinates are the pixels of the latest screenshot. The owner may be using the computer at the same time: don't close their windows or programs, don't type into windows you didn't open, and leave the screen as you found it when done.": 'Эта задача выполняется на компьютере владельца, и ты можешь видеть его экран и управлять им инструментами mcp__nightshift-screen__* (screenshot, click, move_mouse, drag, scroll, type_text, key, wait). Пользуйся ими, когда задаче нужен графический интерфейс: запустить и проверить приложение или игру, которую ты делаешь, посмотреть, как что-то отрисовано, поработать с программой без командной строки. Сначала сделай снимок экрана и делай новый после каждого действия; координаты — пиксели последнего снимка. Владелец может в это время сам работать за компьютером: не закрывай его окна и программы, не печатай в окна, которые открыл не ты, и в конце оставь экран таким, каким он был.',
+    "The server works again": "Сервер снова работает",
+    "Device “{name}” works again": "Устройство «{name}» снова работает",
+    "The server is paused: nothing runs here until it is resumed": "Сервер на паузе: здесь ничего не запускается, пока его не возобновят",
+    "Device “{name}” is paused: nothing runs there until it is resumed": "Устройство «{name}» на паузе: там ничего не запускается, пока его не возобновят",
+    " (tasks paused: {n})": " (задач поставлено на паузу: {n})",
+    "the server is paused: the task starts when it is resumed": "сервер на паузе: задача запустится, когда его возобновят",
+    "the device “{name}” is paused: the task starts when it is resumed": "устройство «{name}» на паузе: задача запустится, когда его возобновят",
+    "the device “{name}” is paused": "устройство «{name}» на паузе",
+    "the server is paused": "сервер на паузе",
+    "The server is paused": "Сервер на паузе",
+    "Paused: the device “{name}” is paused; the task goes on in the same session when it is resumed": "На паузе: устройство «{name}» на паузе; задача продолжится в той же сессии, когда его возобновят",
+    "Paused: the server is paused; the task goes on in the same session when it is resumed": "На паузе: сервер на паузе; задача продолжится в той же сессии, когда его возобновят",
+    "{project}: “{title}” is paused — {reason}": "{project}: «{title}» на паузе — {reason}",
 }
 
 # Words with Russian plural forms for i18n.plural(): the English singular -> (one, few, many).

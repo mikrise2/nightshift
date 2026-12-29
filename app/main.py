@@ -192,6 +192,7 @@ class DeviceIn(BaseModel):
 class DevicePatchIn(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=60)
     screen: bool | None = None                   # its screen may be seen and controlled
+    paused: bool | None = None                   # nothing runs there until it is resumed
 
 
 class ScreenActionIn(BaseModel):
@@ -746,6 +747,21 @@ def create_app(cfg: Config | None = None) -> FastAPI:
         scheduler.wake()
         return {"ok": True}
 
+    @app.post("/api/server/{state}")
+    async def server_toggle(state: str):
+        """Pauses the server as a machine: no task or session runs here (devices go on), running ones pause."""
+        if state not in ("pause", "resume"):
+            raise HTTPException(404)
+        paused = state == "pause"
+        stopped = 0
+        if paused != bool(settings.get("server_paused")):
+            stopped = scheduler.pause_machine(None, paused)
+            activity.add(tr("The server is paused: nothing runs here until it is resumed")
+                         + (tr(" (tasks paused: {n})", n=stopped) if stopped else "") if paused
+                         else tr("The server works again"), "warn" if paused else "info")
+        broker.publish("devices", {})
+        return {"ok": True, "stopped": stopped}
+
     @app.get("/api/settings")
     async def get_settings():
         spec = {k: {"type": t, "default": settings.default(k), "extra": e} for k, (t, _d, e) in SETTINGS_SPEC.items()}
@@ -758,6 +774,8 @@ def create_app(cfg: Config | None = None) -> FastAPI:
 
     @app.patch("/api/settings")
     async def patch_settings(body: dict[str, Any]):
+        if "server_paused" in body:  # pausing the server stops what runs there: only through /api/server/…
+            await server_toggle("pause" if body.pop("server_paused") else "resume")
         try:
             result = settings.update(body)
         except SettingsError as exc:
@@ -1973,8 +1991,14 @@ def create_app(cfg: Config | None = None) -> FastAPI:
             activity.add(tr("Device “{name}”: its screen may be seen and controlled (here and by Claude in its tasks)",
                             name=device["name"]) if body.screen
                          else tr("Device “{name}”: screen control is off", name=device["name"]), "warn" if body.screen else "info")
+        stopped = 0
+        if body.paused is not None and body.paused != bool(device.get("paused")):
+            stopped = scheduler.pause_machine(device_id, body.paused)
+            activity.add(tr("Device “{name}” is paused: nothing runs there until it is resumed", name=device["name"])
+                         + (tr(" (tasks paused: {n})", n=stopped) if stopped else "") if body.paused
+                         else tr("Device “{name}” works again", name=device["name"]), "warn" if body.paused else "info")
         broker.publish("devices", {})
-        return {"ok": True}
+        return {"ok": True, "stopped": stopped}
 
     def screen_device(device_id: int) -> dict:
         device = device_or_404(device_id)

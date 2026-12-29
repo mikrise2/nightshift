@@ -93,10 +93,10 @@ const WINDOW_LABEL = {
   seven_day_overage_included: tr('Week with extra usage'), seven_day_fable: tr('Week · Fable'),
 };
 const STATE_LABEL = {
-  running: tr('working'), idle: tr('idle'), waiting: tr('waiting'), paused: tr('on pause'), off_hours: tr('off hours'),
+  running: tr('working'), idle: tr('idle'), waiting: tr('waiting'), paused: tr('on pause'), server_paused: tr('the server is paused'), off_hours: tr('off hours'),
   checking: tr('checking limits'), starting: tr('starting'), auth: tr('waiting for the Claude sign-in'),
 };
-const STATE_DOT = { running: 'run', checking: 'run', idle: 'ok', waiting: 'warn', paused: '', off_hours: '', starting: '', auth: 'err' };
+const STATE_DOT = { running: 'run', checking: 'run', idle: 'ok', waiting: 'warn', paused: '', server_paused: '', off_hours: '', starting: '', auth: 'err' };
 const RC_STATE = {
   running: [tr('working'), 'done'], starting: [tr('starting'), 'running'], stopping: [tr('stopping'), 'paused'],
   paused: [tr('off until the limit resets'), 'paused'], error: [tr('error'), 'failed'], stopped: [tr('off'), ''],
@@ -511,6 +511,7 @@ function renderTopbar() {
     h('a', { class: 'pill', href: '#/queue', title: reason },
       h('span', { class: `dot ${STATE_DOT[sch.state] || ''}` }), h('span', {}, tr('Queue: {v0}', { v0: STATE_LABEL[sch.state] || sch.state || '' })),
       reason ? h('span', { class: 'reason' }, reason) : null),
+    pausedMachinesPill(st),
     h('span', { class: 'spacer' }),
     h('div', { class: 'mini-meters' }, mini(tr('5 h'), windows.five_hour, caps.session), mini(tr('Week'), windows.seven_day, caps.weekly)),
     pauseButton());
@@ -524,6 +525,37 @@ function renderTopbar() {
   if (countEl) countEl.textContent = queued ? String(queued) : '';
   const foot = $('#nav-foot');
   if (foot) foot.textContent = `v${(S.me && S.me.version) || st.version || ''} · ${st.cli && st.cli.version ? 'Claude Code ' + st.cli.version.split(' ')[0] : tr('CLI not found')}`;
+}
+
+/** Machines the owner paused (the server, devices): a reminder in the top bar, a link to Settings → Devices. */
+function pausedMachinesPill(st) {
+  const names = [st.server_paused ? tr('Server') : null, ...(S.devices || []).filter(d => d.paused).map(d => d.name)].filter(Boolean);
+  if (!names.length) return null;
+  return h('a', { class: 'pill', href: '#/settings', title: tr('Paused machines: nothing runs there until you resume them (Settings → Devices)') },
+    h('span', { class: 'dot warn' }), h('span', {}, tr('⏸ Paused: {names}', { names: names.join(', ') })));
+}
+
+/** Pauses or resumes a machine: a device, or the server for null. Returns true when it changed. */
+async function toggleMachine(d) {
+  const name = d ? d.name : tr('Server');
+  const paused = d ? !!d.paused : !!(S.status && S.status.server_paused);
+  const running = ((S.status && S.status.running) || []).filter(r => (r.device_id || null) === (d ? d.id : null));
+  if (!paused && running.length && !confirm(tr('Pause “{name}”? Tasks running there now ({n}) are paused and go on in the same session when you resume it.', { name, n: running.length }))) return false;
+  const r = await act(() => (d ? patch(`/api/devices/${d.id}`, { paused: !paused }) : post(`/api/server/${paused ? 'resume' : 'pause'}`)),
+    paused ? tr('“{name}” works again', { name }) : tr('“{name}” is paused', { name }));
+  if (!r) return false;
+  await refreshStatus();
+  await refreshDevices();
+  return true;
+}
+
+function machinePauseBtn(d, after) {
+  const paused = d ? !!d.paused : !!(S.status && S.status.server_paused);
+  return h('button', {
+    class: `small ${paused ? 'primary' : 'ghost'}`,
+    title: paused ? tr('Let tasks run here again') : tr('Nothing starts here, and what runs now is paused until you resume'),
+    onclick: async () => { if (await toggleMachine(d)) after(); },
+  }, paused ? tr('▶ Resume') : tr('❚❚ Pause'));
 }
 
 function renderGlobalAlert() {
@@ -582,7 +614,7 @@ const refreshProjectsSoon = debounce(refreshProjects, 800);
 
 /* Computers that run tasks with the Nightshift agent (Settings → Devices). */
 async function refreshDevices() {
-  try { S.devices = (await api('/api/devices')).devices; call('onDevices', S.devices); } catch (_) { /* ignore */ }
+  try { S.devices = (await api('/api/devices')).devices; renderTopbar(); call('onDevices', S.devices); } catch (_) { /* ignore */ }
 }
 const refreshDevicesSoon = debounce(refreshDevices, 500);
 const deviceName = id => ((S.devices || []).find(d => d.id === id) || {}).name || tr('a removed device');
@@ -3480,10 +3512,11 @@ function devicesCard() {
   function deviceItem(d) {
     const status = d.online ? h('span', { class: 'badge done' }, tr('online')) : h('span', { class: 'badge' }, tr('offline'));
     const tokenBox = h('div');
+    const pausedBadge = d.paused ? h('span', { class: 'badge paused', title: tr('Nothing runs here until you resume it') }, tr('paused')) : null;
     return h('div', { class: 'item', style: 'align-items:flex-start' },
       h('span', { class: `dot ${d.online ? 'ok' : ''}`, style: 'margin-top:6px' }),
       h('div', { class: 'grow', style: 'min-width:0' },
-        h('div', { class: 'row wrap', style: 'gap:6px' }, h('b', {}, '💻 ', d.name), status,
+        h('div', { class: 'row wrap', style: 'gap:6px' }, h('b', {}, '💻 ', d.name), status, pausedBadge,
           d.outdated ? h('span', { class: 'badge warn', title: tr('It updates itself between tasks') }, tr('agent {v}', { v: d.agent_version })) : null,
           d.running ? h('a', { class: 'badge running', href: `#/t/${d.running.task_id}` }, d.running.title) : null),
         h('div', { class: 'tiny muted', style: 'overflow-wrap:anywhere' },
@@ -3492,6 +3525,7 @@ function devicesCard() {
         screenToggle(d),
         tokenBox),
       h('div', { class: 'row', style: 'gap:2px' },
+        machinePauseBtn(d, load),
         d.screen ? h('a', { class: 'btn small', href: `#/screen/${d.id}`, title: tr('See the screen of the device and control it') }, tr('🖥 Screen')) : null,
         iconBtn('✎', tr('Rename'), async () => { const name = prompt(tr('Device name'), d.name); return name && name.trim() ? patch(`/api/devices/${d.id}`, { name: name.trim() }) : null; }, load),
         h('button', { class: 'small ghost', title: tr('A new token and the connection command; the old token stops working'), onclick: async () => {
@@ -3502,13 +3536,26 @@ function devicesCard() {
         iconBtn('✕', tr('Remove'), async () => (confirm(tr('Remove the device “{name}”? Its queued tasks leave the queue, the files on it stay.', { name: d.name })) ? del(`/api/devices/${d.id}`) : null), load, 'danger')));
   }
 
+  function serverItem() {
+    const paused = !!(S.status && S.status.server_paused);
+    const running = ((S.status && S.status.running) || []).filter(r => !r.device_id);
+    return h('div', { class: 'item', style: 'align-items:flex-start' },
+      h('span', { class: 'dot ok', style: 'margin-top:6px' }),
+      h('div', { class: 'grow', style: 'min-width:0' },
+        h('div', { class: 'row wrap', style: 'gap:6px' }, h('b', {}, '🖥 ', tr('Server')),
+          paused ? h('span', { class: 'badge paused', title: tr('Nothing runs here until you resume it') }, tr('paused')) : null,
+          running.map(r => h('a', { class: 'badge running', href: `#/t/${r.task_id}` }, r.title))),
+        h('div', { class: 'tiny muted' }, tr('Here, in Nightshift. A pause holds the tasks and sessions of this machine only; devices go on.'))),
+      h('div', { class: 'row', style: 'gap:2px' }, machinePauseBtn(null, load)));
+  }
+
   function render(list) {
     const name = h('input', { type: 'text', placeholder: tr('For example: MacBook') });
     const addBtn = h('button', { class: 'primary small', type: 'submit' }, tr('Add a device'));
     fill(el,
       h('div', { class: 'card-head', style: 'margin-bottom:0' }, h('h2', {}, tr('Devices'))),
       h('div', { class: 'small muted' }, tr('Your computers can run tasks too: a big project (a Godot game, for example) lives and runs on the laptop, while the tasks, the logs and the results are here. Choose where a task runs in the task itself or as the project default. The .env, the Claude sessions and the material from claude.ai are kept on the server, so another computer works with just its token.')),
-      list.length ? h('div', { class: 'list' }, list.map(deviceItem)) : null,
+      h('div', { class: 'list' }, serverItem(), list.map(deviceItem)),
       h('form', { class: 'row wrap', onsubmit: async e => {
         e.preventDefault();
         if (!name.value.trim()) { name.focus(); return; }

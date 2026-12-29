@@ -213,6 +213,7 @@ MIGRATIONS = (
     ("tasks", "device_id", "INTEGER REFERENCES devices(id) ON DELETE SET NULL"),  # NULL: runs on the server
     ("runs", "device_id", "INTEGER REFERENCES devices(id) ON DELETE SET NULL"),
     ("devices", "screen", "INTEGER NOT NULL DEFAULT 0"),      # its screen may be seen and controlled (web, Claude)
+    ("devices", "paused", "INTEGER NOT NULL DEFAULT 0"),      # nothing runs there until it is resumed
 )
 
 
@@ -350,6 +351,8 @@ SETTINGS_SPEC: dict[str, tuple[str, Any, Any]] = {
     "probe_model": ("str", "haiku", None),
     # Schedule
     "scheduler_paused": ("bool", False, None),
+    # The server as a machine is paused: no task or session runs on it (devices go on), running ones are paused.
+    "server_paused": ("bool", False, None),
     "active_hours": ("str", "", None),
     "timezone": ("str", "", None),
     "max_parallel": ("int", 1, (1, 4)),

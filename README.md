@@ -350,6 +350,13 @@ The queue's rules hold for devices as well: the limits (it is the same subscript
 hours and one task per project at a time. A device runs one task at a time and doesn't take the server's
 slots or memory.
 
+**Pausing one machine.** In Settings → Devices every device, and the server itself, has a "❚❚ Pause" button
+(the top bar then shows "⏸ Paused: …"). While a machine is paused nothing starts on it — queued tasks, "run
+now", session messages — and their reason in the queue says so; a task running there at that moment is stopped
+softly and goes back to the queue, and after "▶ Resume" it goes on in the same session. The other machines go on
+working. The queue's pause (the button in the top bar) is different: it holds new queued tasks everywhere and
+leaves what runs alone.
+
 **What the server keeps, so that changing computers needs no setup:**
 - *the code*: the project's git address (origin of the server folder, or the one set in the project
   settings). A device that has no copy yet clones it. After a successful task the device makes the

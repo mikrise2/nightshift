@@ -1,3 +1,3 @@
 """Nightshift: a self-hosted task queue and dashboard for the Claude Code CLI."""
 
-__version__ = "1.18.0"
+__version__ = "1.19.0"

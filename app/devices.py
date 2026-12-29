@@ -132,6 +132,13 @@ class DeviceHub:
     def set_screen(self, device_id: int, allowed: bool) -> None:
         self.db.update("devices", device_id, screen=1 if allowed else 0)
 
+    def set_paused(self, device_id: int, paused: bool) -> None:
+        self.db.update("devices", device_id, paused=1 if paused else 0)
+
+    def paused(self, device_id: int | None) -> bool:
+        device = self.get(device_id)
+        return bool(device and device.get("paused"))
+
     def screen_allowed(self, device_id: int | None) -> bool:
         device = self.get(device_id)
         return bool(device and device.get("screen"))
@@ -191,6 +198,7 @@ class DeviceHub:
             "online": self.online(device["id"]), "info": info,
             "outdated": bool(device["agent_version"]) and device["agent_version"] != __version__,
             "running": (busy or {}).get(device["id"]), "screen": bool(device.get("screen")),
+            "paused": bool(device.get("paused")),
         }
 
     def list(self) -> list[dict]:

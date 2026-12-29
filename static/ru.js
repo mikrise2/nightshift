@@ -953,7 +953,18 @@ window.NIGHTSHIFT_RU = {
   "A shortcut: modifiers ctrl, shift, alt, cmd (the Windows key on Windows) and a key": "Сочетание: модификаторы ctrl, shift, alt, cmd (на Windows — клавиша Windows) и клавиша",
   "Device not found": "Устройство не найдено",
   "Screen control is off": "Управление экраном выключено",
-  "Turn it on for this device in Settings → Devices.": "Включите его для этого устройства в «Настройки → Устройства»."
+  "Turn it on for this device in Settings → Devices.": "Включите его для этого устройства в «Настройки → Устройства».",
+  "the server is paused": "сервер на паузе",
+  "Paused machines: nothing runs there until you resume them (Settings → Devices)": "Машины на паузе: там ничего не запускается, пока вы их не возобновите (Настройки → Устройства)",
+  "⏸ Paused: {names}": "⏸ На паузе: {names}",
+  "Pause “{name}”? Tasks running there now ({n}) are paused and go on in the same session when you resume it.": "Поставить «{name}» на паузу? Задачи, которые там сейчас идут ({n}), встанут на паузу и продолжатся в той же сессии, когда вы её снимете.",
+  "“{name}” works again": "«{name}» снова работает",
+  "“{name}” is paused": "«{name}» на паузе",
+  "Let tasks run here again": "Снова разрешить задачи здесь",
+  "Nothing starts here, and what runs now is paused until you resume": "Здесь ничего не запускается, а то, что идёт сейчас, встаёт на паузу до возобновления",
+  "▶ Resume": "▶ Возобновить",
+  "Nothing runs here until you resume it": "Здесь ничего не запускается, пока вы не возобновите",
+  "Here, in Nightshift. A pause holds the tasks and sessions of this machine only; devices go on.": "Здесь, в Nightshift. Пауза держит задачи и сессии только этой машины; устройства продолжают работать."
  },
  "plurals": {
   "branch": [

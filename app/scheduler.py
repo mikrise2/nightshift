@@ -122,7 +122,7 @@ class RunHandle:
     saw_init: bool = False
     last_event: float = 0.0
     last_limits: float = 0.0
-    stop_mode: str | None = None          # pause | user | shutdown | memory
+    stop_mode: str | None = None          # pause | user | shutdown | memory | machine
     stop_at: float | None = None          # when we asked it to stop
     oom_kills: int = 0                    # processes of the run the kernel killed for lack of memory
     result_at: float | None = None        # when the CLI reported the end of the turn
@@ -382,6 +382,7 @@ class Scheduler:
             "scheduler": self.state, "running": running, "counts": counts, "usage": self.usage_payload(),
             "cli": self.cli, "billing": self.billing_payload(), "auth_problem": self.auth_problem,
             "memory": {**self.memory.payload(), "fence": self.cgroups.note} if self.memory else None,
+            "server_paused": bool(self.settings.get("server_paused")),
         }
 
     def _publish_task(self, task_id: int, project_id: int) -> None:
@@ -410,6 +411,7 @@ class Scheduler:
         s = self.settings.all()
         self._release_paused(now)
         self._watch_devices(now)
+        self._stop_on_paused_machines(s)
         self._memory_check(s, now)
         if self.handles:
             await self._probe_during_runs(s, now)
@@ -443,6 +445,8 @@ class Scheduler:
         if picked is None:
             if s["scheduler_paused"]:
                 return self._set_state("paused", tr("The queue is paused"), None, 30)
+            if s["server_paused"] and not self.handles:
+                return self._set_state("server_paused", tr("The server is paused"), None, 30)
             if not queue_free:
                 return self._set_state("running", tr("Tasks running: {n}", n=len(self.handles)), None,
                                        15 if len(self.handles) > 1 else 30)
@@ -629,10 +633,14 @@ class Scheduler:
         if row["project_id"] in self.deploying:
             return tr("the project is being deployed")
         device_id = row.get("device_id")
+        if not device_id and self.settings.get("server_paused"):
+            return tr("the server is paused: the task starts when it is resumed")
         if device_id:
             device = self.devices.get(device_id) if self.devices is not None else None
             if device is None:
                 return tr("the device was removed: choose where to run the task")
+            if device.get("paused"):
+                return tr("the device “{name}” is paused: the task starts when it is resumed", name=device["name"])
             if not self.devices.online(device_id):
                 return tr("waits for the device “{name}” to come online", name=device["name"])
             if any(h.device_id == device_id for h in self.handles.values()):
@@ -1102,6 +1110,39 @@ class Scheduler:
                 self.devices.drop_job(h.device_id, h.run_id)
                 h.proc.queue.put_nowait(("lost", None))
 
+    # ------------------------------------------------------------------ pausing a machine
+    def machine_paused(self, device_id: int | None, s: dict | None = None) -> bool:
+        """A device (or the server, for None) the owner paused: nothing runs there until it is resumed."""
+        if device_id:
+            return self.devices is not None and self.devices.paused(device_id)
+        return bool((s if s is not None else self.settings.all())["server_paused"])
+
+    def pause_machine(self, device_id: int | None, paused: bool) -> int:
+        """Pauses or resumes a machine (a device, or the server for None). While it is paused nothing starts
+        there, not even “run now” or a session message; what runs there now is stopped softly and goes on in
+        the same session once the machine is resumed. Returns how many runs were stopped."""
+        if device_id:
+            self.devices.set_paused(device_id, paused)
+        else:
+            self.settings.update({"server_paused": paused})
+        stopped = self._stop_on_paused_machines() if paused else 0
+        self.broker.publish("status", self.status_payload())
+        self.broker.publish("task", {"id": 0, "project_id": 0})
+        self.wake()
+        return stopped
+
+    def _stop_on_paused_machines(self, s: dict | None = None) -> int:
+        s = s if s is not None else self.settings.all()
+        stopped = 0
+        for h in list(self.handles.values()):
+            if h.stop_mode or not self.machine_paused(h.device_id, s):
+                continue
+            reason = (tr("the device “{name}” is paused", name=h.device_name) if h.device_id
+                      else tr("the server is paused"))
+            self.request_stop(h, "machine", reason)
+            stopped += 1
+        return stopped
+
     def _publish_log(self, handle: RunHandle, entries: list[dict]) -> None:
         self.broker.publish("log", {"run_id": handle.run_id, "task_id": handle.task_id, "entries": entries})
 
@@ -1469,6 +1510,15 @@ class Scheduler:
             fields.update(status="paused", resume_after=iso_from_ts(until), wait_reason=reason, **requeue_fields())
             notify = ("paused", "⏸ " + tr("{project}: “{title}” is paused — {reason}. Going on at ~{time}", project=h.project_name,
                                              title=h.title, reason=reason, time=_fmt_until(until)))
+        elif h.stop_mode == "machine":
+            # Back in the queue at once: blocked_reason keeps it waiting until the machine is resumed.
+            run_status = "paused"
+            reason = (tr("Paused: the device “{name}” is paused; the task goes on in the same session when it is resumed",
+                         name=h.device_name) if h.device_id
+                      else tr("Paused: the server is paused; the task goes on in the same session when it is resumed"))
+            fields.update(status="queued", wait_reason=reason, **requeue_fields())
+            notify = ("paused", "⏸ " + tr("{project}: “{title}” is paused — {reason}", project=h.project_name,
+                                             title=h.title, reason=h.stop_reason))
         elif h.stop_mode == "user":
             run_status = "stopped"
             fields.update(status="todo", wait_reason=tr(STOPPED_BY_HAND), **requeue_fields())

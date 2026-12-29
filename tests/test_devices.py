@@ -472,3 +472,88 @@ def test_agent_uses_macos_keychain_when_python_has_no_certificates(monkeypatch, 
     assert context.cert_store_stats()["x509_ca"] > 10
     assert (tmp_path / "cacerts.pem").is_file()
     assert agent.Api("http://127.0.0.1:1", "nsd_x")._context() is None
+
+
+def wait_init(client, task_id, timeout=30.0):
+    """Until the run's CLI has reported its session (init): only then can a stopped run go on in it."""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        runs = client.get(f"/api/tasks/{task_id}").json()["runs"]
+        if runs and any(e["k"] == "init" for e in client.get(f"/api/runs/{runs[0]['id']}/log").json()["entries"]):
+            return
+        time.sleep(0.2)
+    raise AssertionError("no init line")
+
+
+def test_pause_a_device(live, env):
+    """A paused device starts nothing; what runs there is paused and goes on in the same session on resume."""
+    client = live["client"]
+    project_id, _bare = project_with_origin(env, client)
+    device = client.post("/api/devices", json={"name": "Studio"}).json()
+    agent = start_agent(live["base"], device["token"], env["tmp"] / "studio")
+    try:
+        r = client.post(f"/api/projects/{project_id}/tasks",
+                        json={"prompt": "Long SLOW:1 TURNS:30", "queue": True, "device_id": device["id"]})
+        task_id = r.json()["id"]
+        data = wait_status(client, task_id, {"running"})
+        wait_init(client, task_id)
+        r = client.patch(f"/api/devices/{device['id']}", json={"paused": True})
+        assert r.status_code == 200 and r.json()["stopped"] == 1, r.text
+        assert client.get("/api/devices").json()["devices"][0]["paused"]
+        deadline = time.time() + 60
+        while time.time() < deadline:
+            data = client.get(f"/api/tasks/{task_id}").json()
+            if data["task"]["status"] == "queued" and data["runs"] and data["runs"][0]["status"] != "running":
+                break
+            time.sleep(0.2)
+        assert data["task"]["status"] == "queued" and data["runs"][0]["status"] == "paused", data
+        assert data["task"]["next_kind"] == "resume"
+        time.sleep(1.5)
+        item = next(i for i in client.get("/api/queue").json()["items"] if i["id"] == task_id)
+        assert item["status"] == "queued" and "paused" in item["blocked"], item
+        # not even “run now” starts it on a paused device
+        assert client.post(f"/api/tasks/{task_id}/force").status_code == 200
+        time.sleep(1.5)
+        assert client.get(f"/api/tasks/{task_id}").json()["task"]["status"] == "queued"
+
+        assert client.patch(f"/api/devices/{device['id']}", json={"paused": False}).status_code == 200
+        data = wait_status(client, task_id, {"done", "failed"}, timeout=60)
+        assert data["task"]["status"] == "done" and len(data["runs"]) == 2, data
+        assert data["runs"][0]["kind"] == "resume" and data["runs"][0]["session_id"] == data["runs"][1]["session_id"]
+    finally:
+        agent.stop.set()
+
+
+def test_pause_the_server(client, env):
+    path = make_repo(env["projects"] / "demo")
+    project_id = client.post("/api/projects", json={"name": "demo", "path": str(path)}).json()["id"]
+    r = client.post(f"/api/projects/{project_id}/tasks", json={"prompt": "Long SLOW:1 TURNS:30", "queue": True})
+    task_id = r.json()["id"]
+    deadline = time.time() + 30
+    while client.get(f"/api/tasks/{task_id}").json()["task"]["status"] != "running" and time.time() < deadline:
+        time.sleep(0.1)
+    wait_init(client, task_id)
+    r = client.post("/api/server/pause")
+    assert r.status_code == 200 and r.json()["stopped"] == 1, r.text
+    assert client.get("/api/status").json()["server_paused"]
+    deadline = time.time() + 60
+    while time.time() < deadline:
+        data = client.get(f"/api/tasks/{task_id}").json()
+        if data["task"]["status"] == "queued" and data["runs"][0]["status"] != "running":
+            break
+        time.sleep(0.2)
+    assert data["task"]["status"] == "queued" and data["runs"][0]["status"] == "paused", data
+    other = client.post(f"/api/projects/{project_id}/tasks", json={"prompt": "quick", "queue": True}).json()["id"]
+    client.post(f"/api/tasks/{other}/force")
+    time.sleep(1.5)
+    items = {i["id"]: i for i in client.get("/api/queue").json()["items"]}
+    assert "server is paused" in items[task_id]["blocked"] and items[other]["status"] == "queued"
+    # the settings form can't switch it around the pause (and the stop of what runs)
+    assert client.patch("/api/settings", json={"server_paused": False}).status_code == 200
+    assert not client.get("/api/status").json()["server_paused"]
+    deadline = time.time() + 30
+    while {client.get(f"/api/tasks/{t}").json()["task"]["status"] for t in (task_id, other)} != {"done"} \
+            and time.time() < deadline:
+        time.sleep(0.2)
+    data = client.get(f"/api/tasks/{task_id}").json()
+    assert data["task"]["status"] == "done" and data["runs"][0]["kind"] == "resume", data
