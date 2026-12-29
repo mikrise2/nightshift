@@ -1405,9 +1405,13 @@ function ProjectArtifacts(project, params) {
   let currentItem = Number(params.get('item')) || null;
   let side = null;
   let pane = null;
+  // Where the files are read: the server's folder or the project's copy on its device ('auto': the server
+  // when it has the files, else the device).
+  let source = ['server', 'device'].includes(params.get('source')) ? params.get('source') : 'auto';
+  const src = sep => (source === 'auto' ? '' : `${sep}source=${source}`);
 
   async function load() {
-    const [g, c] = await Promise.all([api(`/api/projects/${project.id}/gallery`).catch(() => ({ groups: [], recent: [], total: 0, claude: [] })),
+    const [g, c] = await Promise.all([api(`/api/projects/${project.id}/gallery${src('?')}`).catch(e => ({ groups: [], recent: [], total: 0, claude: [], error: e.message })),
       api(`/api/claude?project_id=${project.id}`).catch(() => ({ items: [] }))]);
     gal = g;
     docs = (c.items || []).filter(i => ['doc', 'notes'].includes(i.kind) || (i.kind === 'artifact' && !g.claude.some(v => v.id === i.id)));
@@ -1422,7 +1426,24 @@ function ProjectArtifacts(project, params) {
   function renderTop() {
     const pics = gal.total + gal.claude.length;
     fill(top, seg(tr('🖼 Pictures and diagrams{v0}', { v0: pics ? ' · ' + pics : '' }), 'gallery'), seg(tr('📄 Documents{v0}', { v0: docs.length ? ' · ' + docs.length : '' }), 'docs'),
-      h('span', { class: 'spacer' }), seg(tr('Project files'), 'files'));
+      h('span', { class: 'spacer' }), sourceBar(), seg(tr('Project files'), 'files'));
+  }
+
+  function sourceBar() {
+    const info = gal.source;
+    if (!info || !info.device_id) return null;
+    const pick = (label, value, title) => h('button', {
+      class: `small ${info.kind === value ? 'primary' : 'ghost'}`, title,
+      onclick: async () => { if (info.kind === value) return; source = value; data = null; body.replaceChildren(loading()); await load(); },
+    }, label);
+    const device = `💻 ${info.device_name}${info.online ? '' : ' · ' + tr('offline')}`;
+    return h('span', { class: 'row', style: 'gap:4px' }, h('span', { class: 'tiny faint' }, tr('Files from:')),
+      pick(tr('server'), 'server', info.server_files ? tr('The project folder on the server') : tr('The server has no copy of the project')),
+      pick(device, 'device', tr('The copy on the device: read on request, nothing is copied to the server')));
+  }
+
+  function sourceError(error) {
+    return error ? h('div', { class: 'callout warn small', style: 'margin-bottom:10px' }, error) : null;
   }
 
   async function render() {
@@ -1444,11 +1465,11 @@ function ProjectArtifacts(project, params) {
     if (gal.recent.length) sections.push(group(tr('Created by Nightshift tasks'), gal.recent, true));
     gal.groups.forEach((g, i) => sections.push(group(g.dir || tr('project root'), g.items, i < 2 && !gal.recent.length)));
     if (!sections.length) {
-      fill(body, h('div', { class: 'card' }, empty(tr('No pictures yet'),
+      fill(body, h('div', { class: 'card' }, sourceError(gal.error), empty(tr('No pictures yet'),
         tr('Diagrams, screenshots, illustrations and designs from Claude show up here as soon as they are in the project or a task creates them. Code is on the “Project files” tab.'))));
       return;
     }
-    fill(body, h('div', { class: 'card' }, sections,
+    fill(body, h('div', { class: 'card' }, sourceError(gal.error), sections,
       h('div', { class: 'tiny faint', style: 'margin-top:12px' }, tr('Platform icons, builds and service folders are not shown. The folder that should come first can be set in the project settings (“Artifacts folder”).'))));
   }
 
@@ -1531,7 +1552,7 @@ function ProjectArtifacts(project, params) {
     split();
     if (!data) {
       fill(side, loading());
-      data = await api(`/api/projects/${project.id}/artifacts`);
+      data = await api(`/api/projects/${project.id}/artifacts${src('?')}`);
       if (dir === null) dir = params.get('dir') || data.artifacts_dir || '';
     }
     await renderSide();
@@ -1550,14 +1571,14 @@ function ProjectArtifacts(project, params) {
         h('div', { class: 'group-title' }, h('a', { href: `#/t/${r.task_id}` }, r.title), h('span', { class: 'faint' }, ' · ', fmtTime(r.finished_at || r.started_at))),
         (r.changes || []).map(c => fileLink(c.path, r.git_after && c.committed ? r.git_after : null, null, c.change)),
       ]);
-      fill(side, header, groups.length ? h('div', { class: 'file-list' }, groups) : empty(tr('No changes yet'), tr('Files that tasks create or change will appear here.')));
+      fill(side, header, sourceError(data.error), groups.length ? h('div', { class: 'file-list' }, groups) : empty(tr('No changes yet'), tr('Files that tasks create or change will appear here.')));
     } else if (sub === 'latest') {
       const filesList = (data.files || []).filter(f => f.exists);
       fill(side, header, filesList.length ? h('div', { class: 'file-list' }, filesList.map(f => fileLink(f.path, null, h('span', { class: 'tiny faint nowrap' }, fmtTime(f.at)), f.change))) : empty(tr('Empty so far'), ''));
     } else {
       fill(side, header, loading());
       let listing;
-      try { listing = await api(`/api/projects/${project.id}/tree?path=${encodeURIComponent(dir)}`); } catch (e) {
+      try { listing = await api(`/api/projects/${project.id}/tree?path=${encodeURIComponent(dir)}${src('&')}`); } catch (e) {
         fill(side, header, h('div', { class: 'callout err' }, e.message));
         return;
       }
@@ -1574,7 +1595,7 @@ function ProjectArtifacts(project, params) {
     currentSha = sha;
     fill(pane, loading());
     let info;
-    try { info = await api(`/api/projects/${project.id}/file?path=${encodeURIComponent(path)}`); } catch (e) {
+    try { info = await api(`/api/projects/${project.id}/file?path=${encodeURIComponent(path)}${src('&')}`); } catch (e) {
       fill(pane, h('div', { class: 'card-head' }, h('h3', { class: 'mono ellipsis' }, path)), h('div', { class: 'callout warn' }, e.message),
         h('div', { style: 'margin-top:12px' }, diffButton(path, sha, pane)));
       return;
@@ -1607,7 +1628,7 @@ function ProjectArtifacts(project, params) {
     return h('button', {
       class: 'small',
       onclick: async () => {
-        const d = await act(() => api(`/api/projects/${project.id}/diff?path=${encodeURIComponent(path)}${sha ? `&sha=${sha}` : ''}`));
+        const d = await act(() => api(`/api/projects/${project.id}/diff?path=${encodeURIComponent(path)}${sha ? `&sha=${sha}` : ''}${src('&')}`));
         if (!d) return;
         if (!d.diff.trim()) { toast(tr('No changes since the last commit')); return; }
         const pre = h('pre', { class: 'code diff' });

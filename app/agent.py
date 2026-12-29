@@ -32,12 +32,13 @@ import tarfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any
 
-from . import __version__, claude_cli, gitops
-from .i18n import set_language
+from . import __version__, claude_cli, files, gallery, gitops
+from .i18n import set_language, tr
 from .sessions import claude_home, project_folder_name, valid_session_id
 
 log = logging.getLogger("nightshift.agent")
@@ -47,6 +48,7 @@ GRACE_SIGTERM = 15.0
 HEARTBEAT = 10.0          # an empty batch of events at least this often while a run goes on
 BATCH_WAIT = 0.5
 FINISH_RETRY_FOR = 6 * 3600.0
+ASK_WORKERS = 4           # questions about files answered at once (a gallery asks for many pictures)
 
 
 def agent_home() -> Path:
@@ -341,6 +343,7 @@ class Run:
         self.result: dict | None = None
         self.result_at: float | None = None
         self.session_id = job["spec"].get("resume") or job["spec"].get("session_id")
+        self.pushed = False
         self.thread = threading.Thread(target=self.main, name=f"run-{self.run_id}", daemon=True)
 
     # events -------------------------------------------------------------
@@ -561,6 +564,7 @@ class Run:
                 changes = gitops.diff_commits(folder, snap.get("head"), new_head)
                 if job.get("push"):
                     finish["push_error"] = self.push(folder)
+                    finish["pushed"] = self.pushed
             elif error:
                 finish["commit_error"] = error
         finish["changes"], finish["git_after"] = changes, git_after
@@ -573,6 +577,7 @@ class Run:
         ok, out = _git_ok(folder, *(("push",) if upstream else ("push", "-u", "origin", "HEAD")), timeout=300)
         if ok:
             self.say("the commit is pushed")
+            self.pushed = True
             return None
         self.say(f"git push failed: {out[:300]}")
         return out[:1000]
@@ -607,6 +612,35 @@ class Run:
             log.error("run %s: could not report the end to the server: %s", self.run_id, exc)
 
 
+# --------------------------------------------------------------------------- the server's questions about files
+
+def answer_ask(root: Path, ask: dict) -> Any:
+    """The server asks about this device's copy of a project (the Artifacts tab): a dict, or (bytes, mime)."""
+    base = root.resolve()
+    folder = (base / str(ask.get("folder") or "")).resolve()
+    if folder == base or base not in folder.parents:
+        raise files.PathError(tr("The path leads outside the project"))
+    if not folder.is_dir():
+        raise files.PathError(tr("The project is not on this device yet (no folder {folder})", folder=str(folder)))
+    op, rel = ask.get("op"), str(ask.get("path") or "")
+    if op == "list":
+        return files.list_dir(folder, rel)
+    if op == "preview":
+        return files.preview(folder, rel)
+    if op == "raw":
+        return files.read_raw(folder, rel)
+    if op == "diff":
+        files.resolve_inside(folder, rel)
+        sha = ask.get("sha") if isinstance(ask.get("sha"), str) else None
+        return {"diff": gitops.file_diff(folder, sha, rel)}
+    if op == "images":
+        return {"images": gallery.image_sizes(folder)}
+    if op == "exists":
+        paths = [str(x) for x in ask.get("paths") or []]
+        return {"exists": files.existing(folder, paths)}
+    raise ValueError(f"unknown question: {op}")
+
+
 # --------------------------------------------------------------------------- the agent
 
 class Agent:
@@ -618,6 +652,7 @@ class Agent:
         self.runs: dict[int, Run] = {}
         self.lock = threading.Lock()
         self.stop = threading.Event()
+        self.ask_slots = threading.BoundedSemaphore(ASK_WORKERS)
 
     def info(self) -> dict[str, Any]:
         env = claude_cli.child_env(dict(os.environ), "subscription", None)
@@ -671,6 +706,8 @@ class Agent:
                     run = self.runs.get(int(run_id))
                 if run is not None:
                     run.signal(how)
+            for ask in reply.get("asks") or []:
+                threading.Thread(target=self.answer, args=(ask,), name="ask", daemon=True).start()
             for job in reply.get("jobs") or []:
                 run = Run(self, job)
                 with self.lock:
@@ -686,6 +723,26 @@ class Agent:
                 for thread in threads:
                     thread.join()
                 return
+
+    def answer(self, ask: dict) -> None:
+        ask_id = urllib.parse.quote(str(ask.get("id") or ""), safe="")
+        with self.ask_slots:
+            try:
+                result = answer_ask(self.root, ask)
+            except (OSError, ValueError) as exc:  # files.PathError is a ValueError
+                result = {"error": str(exc) or exc.__class__.__name__}
+            except Exception as exc:  # noqa: BLE001 - a bad question must not stop the agent
+                log.exception("answering %s", ask.get("op"))
+                result = {"error": str(exc) or exc.__class__.__name__}
+        try:
+            if isinstance(result, tuple):
+                data, mime = result
+                self.api.request("POST", f"/api/agent/asks/{ask_id}?mime={urllib.parse.quote(mime, safe='')}",
+                                 data=data, timeout=300, content_type="application/octet-stream")
+            else:
+                self.api.request("POST", f"/api/agent/asks/{ask_id}", result, timeout=60)
+        except (ApiError, OSError, ValueError) as exc:
+            log.warning("could not send the answer about %s: %s", ask.get("op"), exc)
 
     def self_update(self, version: str) -> None:
         """The server has a newer Nightshift: take its agent and start again (only between runs)."""

@@ -935,7 +935,7 @@ class Scheduler:
             git_url = out.stdout.strip() if out.returncode == 0 else ""
             if git_url:
                 git_url = await asyncio.to_thread(gitops.device_url, git_url)
-        folder = pcfg["device_folder"].strip() or devices_mod.folder_slug(row["project_name"])
+        folder = devices_mod.device_folder(pcfg, row["project_name"])
         run_id = self.db.insert(
             "runs", task_id=task_id, project_id=project_id, kind=kind, status="running", billing="subscription",
             model=model or None, session_id=session_id, prompt=prompt, started_at=utcnow(),
@@ -1029,6 +1029,24 @@ class Scheduler:
         h.proc.finish = payload
         h.proc.queue.put_nowait(("exit", payload))
         return {"known": True}
+
+    async def _sync_server_copy(self, project_id: int) -> None:
+        """A device pushed its commit: the server's copy of the project (if it has one and it is clean) is
+        brought up to it with a fast-forward, so the Artifacts tab and the next run on the server see it.
+        A folder the server doesn't have is not cloned (big assets stay on the devices)."""
+        if any(x.project_id == project_id and not x.device_id for x in self.handles.values()):
+            return  # a run on the server works in that folder now
+        row = self.db.one("SELECT path FROM projects WHERE id = ?", (project_id,))
+        if row is None:
+            return
+        try:
+            outcome = await asyncio.to_thread(gitops.fast_forward, row["path"])
+        except Exception:  # noqa: BLE001
+            log.exception("syncing the server copy of project %s failed", project_id)
+            return
+        log.info("project %s: the server copy after a device's push: %s", project_id, outcome)
+        if outcome == "updated":
+            self.broker.publish("project", {"id": project_id})
 
     def _watch_devices(self, now: float) -> None:
         """A run whose device has been silent for minutes is given up; it goes on when the device is back."""
@@ -1292,6 +1310,8 @@ class Scheduler:
                 stderr_text = "\n".join(h.stderr)[-3000:]
             if remote.get("git_before"):
                 self.db.update("runs", h.run_id, git_before=str(remote["git_before"])[:64])
+            if remote.get("pushed") and git_after:
+                asyncio.create_task(self._sync_server_copy(h.project_id))
         else:
             try:
                 changes, git_after = await asyncio.to_thread(gitops.changes_since, h.path, h.snapshot)

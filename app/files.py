@@ -1,4 +1,7 @@
-"""Safe browsing and previewing of files inside a project folder."""
+"""Safe browsing and previewing of files inside a project folder.
+
+The Nightshift agent ships this module too: for a project that lives on a device it answers the same
+questions (a folder's listing, a preview, a file's bytes) about its own copy. Stdlib only."""
 from __future__ import annotations
 
 import mimetypes
@@ -10,6 +13,7 @@ from .i18n import tr
 HIDDEN = {".git"}
 TEXT_LIMIT = 1_000_000
 LIST_LIMIT = 3000
+RAW_LIMIT = 15 * 1024 * 1024   # the most a device sends of one file (the server is short of memory)
 
 IMAGE_TYPES = {
     ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif",
@@ -101,3 +105,25 @@ def preview(root: str | Path, rel: str) -> dict[str, Any]:
     info["text"] = text
     info["kind"] = "markdown" if ext in MARKDOWN else "html" if ext in HTML else "text"
     return info
+
+
+def read_raw(root: str | Path, rel: str, limit: int = RAW_LIMIT) -> tuple[bytes, str]:
+    """A file's bytes and type, for a device's copy of a project; refuses files over the limit."""
+    target = resolve_inside(root, rel)
+    if not target.is_file():
+        raise PathError(tr("File not found"))
+    if target.stat().st_size > limit:
+        raise PathError(tr("The file is bigger than {size} MB: open it on the device", size=limit // (1024 * 1024)))
+    return target.read_bytes(), guess_type(target)
+
+
+def existing(root: str | Path, paths: list[str]) -> list[str]:
+    """Which of the paths are files in the folder."""
+    out = []
+    for rel in paths[:5000]:
+        try:
+            if resolve_inside(root, rel).is_file():
+                out.append(rel)
+        except (PathError, OSError, ValueError):
+            continue
+    return out

@@ -659,6 +659,25 @@ def file_diff(path: str | Path, sha: str | None, file_path: str) -> str:
     return res.stdout[:400_000] if res.returncode == 0 else ""
 
 
+def fast_forward(path: str | Path) -> str:
+    """Brings a clean copy up to its upstream (after a device pushed): "updated", "current", or why not
+    (in English, for the log): no folder, local changes, no upstream, a failed fetch, diverged."""
+    root = Path(path)
+    if not root.is_dir() or not is_repo(root):
+        return "not a repository"
+    if porcelain(root):
+        return "local changes"
+    if git(root, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}", timeout=10).returncode != 0:
+        return "no upstream"
+    error = fetch(root)
+    if error:
+        return f"fetch failed: {error}"
+    before = head(root)
+    if git(root, "merge", "--ff-only", "--quiet", "@{u}", timeout=120).returncode != 0:
+        return "diverged"
+    return "updated" if head(root) != before else "current"
+
+
 # ------------------------------------------------------------------ branches: unpushed and unmerged work
 REF_RE = re.compile(r"^refs/(heads|remotes/origin)/[A-Za-z0-9._@+/-]{1,200}$")
 

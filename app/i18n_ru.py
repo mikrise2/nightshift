@@ -1112,6 +1112,14 @@ RU: dict[str, str] = {
         "Не удалось записать в ~/.ssh: {error}",
     "Deploy key {alias} created for {repo}":
         "Создан ключ доступа {alias} для {repo}",
+    "The file is bigger than {size} MB: open it on the device": "Файл больше {size} МБ: откройте его на устройстве",
+    "The device was removed": "Устройство удалено",
+    "The project's files are on the device “{name}”, and it is offline now": "Файлы проекта на устройстве «{name}», а оно сейчас не в сети",
+    "The device “{name}” did not answer in time": "Устройство «{name}» не ответило вовремя",
+    "(its agent is older than the server: it updates itself between tasks)": "(его агент старше сервера: он обновится сам между задачами)",
+    "The project is not on this device yet (no folder {folder})": "Проекта на этом устройстве ещё нет (нет папки {folder})",
+    "Bad answer": "Неверный ответ",
+    "The project has no device": "У проекта нет устройства",
 }
 
 # Words with Russian plural forms for i18n.plural(): the English singular -> (one, few, many).

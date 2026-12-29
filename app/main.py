@@ -25,7 +25,9 @@ from .claude_import import ClaudeStore, materialize_context
 from .cloud import CloudSessions, token_key
 from .config import BASE_DIR, RESTART_REQUEST, Config, load_config
 from .deploys import DeployError, Deploys
-from .devices import BUNDLE_LIMIT, POLL_SECONDS, SESSION_LIMIT, DeviceHub, build_agent_zip, tar_folder
+from .devices import (
+    BUNDLE_LIMIT, POLL_SECONDS, SESSION_LIMIT, AskError, DeviceHub, build_agent_zip, device_folder, tar_folder,
+)
 from .db import SETTINGS_SPEC, Database, Settings, SettingsError, iso_from_ts, ts_from_iso, utcnow
 from .events import Activity, Broker
 from .i18n import set_language, tr, translate
@@ -211,6 +213,7 @@ class AgentFinishIn(BaseModel):
     git_after: str | None = None
     commit_error: str | None = None
     push_error: str | None = None
+    pushed: bool = False
     prepare_error: str | None = None
     stderr: list[str] = Field(default_factory=list, max_length=200)
 
@@ -616,13 +619,13 @@ def create_app(cfg: Config | None = None) -> FastAPI:
             # Versioned URLs (?v=hash) never change; anything else must be revalidated.
             response.headers["Cache-Control"] = ("public, max-age=31536000, immutable" if request.query_params.get("v")
                                                  else "no-cache")
-        elif path.startswith(("/files/", "/claude-files/", "/api/")):
+        elif path.startswith(("/files/", "/dfiles/", "/claude-files/", "/api/")):
             response.headers.setdefault("Cache-Control", "private, no-store")
         response.headers.setdefault("X-Content-Type-Options", "nosniff")
         response.headers.setdefault("Referrer-Policy", "same-origin")
         for name, value in robots_tag.items():
             response.headers.setdefault(name, value)
-        if not path.startswith(("/files/", "/claude-files/")):
+        if not path.startswith(("/files/", "/dfiles/", "/claude-files/")):
             response.headers.setdefault("Content-Security-Policy", APP_CSP)
             response.headers.setdefault("X-Frame-Options", "DENY")
         return response
@@ -2013,6 +2016,27 @@ def create_app(cfg: Config | None = None) -> FastAPI:
         scheduler.remote_taken(device["id"], answer["jobs"])
         return answer
 
+    @app.post("/api/agent/asks/{ask_id}")
+    async def agent_answer(ask_id: str, request: Request, mime: str = ""):
+        """The agent's answer to a question about its files: JSON, or a file's bytes (application/octet-stream)."""
+        device = agent_device(request)
+        devices.seen[device["id"]] = time.time()
+        chunks, size = [], 0
+        async for chunk in request.stream():
+            size += len(chunk)
+            if size > files.RAW_LIMIT + 1024 * 1024:
+                raise HTTPException(413, tr("Too big"))
+            chunks.append(chunk)
+        data = b"".join(chunks)
+        if request.headers.get("content-type", "").startswith("application/octet-stream"):
+            answer: Any = (data, mime[:200] or "application/octet-stream")
+        else:
+            try:
+                answer = json.loads(data.decode("utf-8") or "{}")
+            except ValueError as exc:
+                raise HTTPException(400, tr("Bad answer")) from exc
+        return {"known": devices.answer(device["id"], ask_id, answer)}
+
     @app.post("/api/agent/runs/{run_id}/events")
     async def agent_events(run_id: int, body: AgentEventsIn, request: Request):
         device = agent_device(request)
@@ -2114,9 +2138,66 @@ def create_app(cfg: Config | None = None) -> FastAPI:
         return {"ok": True}
 
     # ------------------------------------------------------------------ artifacts & files
+    # Where the Artifacts tab reads a project's files: the server's folder, or the copy on a device (a project
+    # that lives on a laptop: a game with big assets is not copied to the server; the agent answers instead).
+    def server_has_files(path: str) -> bool:
+        folder = Path(path)
+        try:
+            return folder.is_dir() and any(child.name != ".git" for child in folder.iterdir())
+        except OSError:
+            return False
+
+    def files_source(project: dict, source: str = "auto") -> dict[str, Any]:
+        """{"kind": "server" | "device", "device_id", "device_name", "online", "folder", "server_files"}"""
+        pcfg = load_project_config(project["config"])
+        device_id = int(pcfg["device_id"] or 0) or db.scalar(
+            "SELECT device_id FROM runs WHERE project_id = ? AND device_id IS NOT NULL ORDER BY id DESC LIMIT 1",
+            (project["id"],))
+        device = devices.get(device_id) if device_id else None
+        on_server = server_has_files(project["path"])
+        info: dict[str, Any] = {"kind": "server", "server_files": on_server, "device_id": None}
+        if device is not None:
+            info.update(device_id=device["id"], device_name=device["name"], online=devices.online(device["id"]),
+                        folder=device_folder(pcfg, project["name"]))
+        if source == "device" and device is None:
+            raise HTTPException(400, tr("The project has no device"))
+        if device is not None and (source == "device" or (source != "server" and not on_server)):
+            info["kind"] = "device"
+        return info
+
+    async def ask_device(src: dict, op: str, **args: Any) -> Any:
+        try:
+            return await devices.ask(src["device_id"], op, folder=src["folder"], **args)
+        except AskError as exc:
+            raise HTTPException(exc.status, str(exc)) from exc
+
+    raw_cache: dict[tuple, tuple[float, bytes, str]] = {}
+    RAW_CACHE_BYTES, RAW_CACHE_SECONDS = 32 * 1024 * 1024, 60.0
+
+    async def device_raw(src: dict, path: str) -> tuple[bytes, str]:
+        """A file's bytes from the device; kept a minute in memory (a gallery or an HTML page asks again)."""
+        key = (src["device_id"], src["folder"], path)
+        now = time.time()
+        hit = raw_cache.get(key)
+        if hit and now - hit[0] < RAW_CACHE_SECONDS:
+            return hit[1], hit[2]
+        data, mime = await ask_device(src, "raw", path=path)
+        for old in [k for k, v in raw_cache.items() if now - v[0] >= RAW_CACHE_SECONDS]:
+            raw_cache.pop(old, None)
+        while raw_cache and sum(len(v[1]) for v in raw_cache.values()) + len(data) > RAW_CACHE_BYTES:
+            raw_cache.pop(min(raw_cache, key=lambda k: raw_cache[k][0]))
+        if len(data) <= RAW_CACHE_BYTES // 4:
+            raw_cache[key] = (now, data, mime)
+        return data, mime
+
+    def file_base(project_id: int, src: dict) -> str:
+        prefix = "dfiles" if src["kind"] == "device" else "files"
+        return f"/{prefix}/{auth.file_token(project_id)}/{project_id}/"
+
     @app.get("/api/projects/{project_id}/artifacts")
-    async def artifacts(project_id: int):
+    async def artifacts(project_id: int, source: str = "auto"):
         project = project_row(project_id)
+        src = files_source(project, source)
         rows = db.all(
             "SELECT r.id, r.task_id, r.status, r.started_at, r.finished_at, r.changes, r.git_after, r.git_before, "
             "t.title FROM runs r JOIN tasks t ON t.id = r.task_id WHERE r.project_id = ? AND r.changes IS NOT NULL "
@@ -2129,15 +2210,25 @@ def create_app(cfg: Config | None = None) -> FastAPI:
                 latest.setdefault(change["path"], {**change, "run_id": row["id"], "task_id": row["task_id"],
                                                    "title": row["title"], "at": row["finished_at"]})
         pcfg = load_project_config(project["config"])
-        root = Path(project["path"])
-        for item in latest.values():
-            item["exists"] = (root / item["path"]).is_file()
-        return {"runs": rows, "files": list(latest.values()), "artifacts_dir": pcfg["artifacts_dir"]}
+        error = None
+        if src["kind"] == "device":
+            try:
+                found = set((await ask_device(src, "exists", paths=list(latest)[:5000])).get("exists") or [])
+            except HTTPException as exc:
+                error, found = exc.detail, {p for p, c in latest.items() if c.get("change") != "deleted"}
+        else:
+            root = Path(project["path"])
+            found = {p for p in latest if (root / p).is_file()}
+        for path, item in latest.items():
+            item["exists"] = path in found
+        return {"runs": rows, "files": list(latest.values()), "artifacts_dir": pcfg["artifacts_dir"],
+                "source": src, "error": error}
 
     @app.get("/api/projects/{project_id}/gallery")
-    async def project_gallery(project_id: int):
+    async def project_gallery(project_id: int, source: str = "auto"):
         """Pictures of the project (schemes, screenshots, illustrations), not code."""
         project = project_row(project_id)
+        src = files_source(project, source)
         rows = db.all(
             "SELECT r.id, r.task_id, r.finished_at, r.changes, t.title FROM runs r JOIN tasks t ON t.id = r.task_id "
             "WHERE r.project_id = ? AND r.changes IS NOT NULL AND r.changes != '[]' ORDER BY r.id DESC LIMIT 300",
@@ -2150,8 +2241,18 @@ def create_app(cfg: Config | None = None) -> FastAPI:
                     from_tasks.setdefault(change["path"], {"task_id": row["task_id"], "title": row["title"],
                                                            "at": row["finished_at"]})
         pcfg = load_project_config(project["config"])
-        data = await asyncio.to_thread(gallery.scan, project["path"], pcfg["artifacts_dir"], from_tasks)
-        data["base_url"] = f"/files/{auth.file_token(project_id)}/{project_id}/"
+        error = None
+        if src["kind"] == "device":
+            try:
+                images = (await ask_device(src, "images")).get("images") or []
+            except HTTPException as exc:
+                error, images = exc.detail, []
+            data = gallery.group([i for i in images if isinstance(i, list) and len(i) == 2], pcfg["artifacts_dir"],
+                                 from_tasks)
+        else:
+            data = await asyncio.to_thread(gallery.scan, project["path"], pcfg["artifacts_dir"], from_tasks)
+        data["base_url"] = file_base(project_id, src)
+        data["source"], data["error"] = src, error
         # designs (snapshots of the canvas) and picture artifacts imported from claude.ai
         visuals = []
         for item in claude_store.listing(project_id=project_id):
@@ -2171,28 +2272,42 @@ def create_app(cfg: Config | None = None) -> FastAPI:
         return data
 
     @app.get("/api/projects/{project_id}/tree")
-    async def tree(project_id: int, path: str = ""):
+    async def tree(project_id: int, path: str = "", source: str = "auto"):
         project = project_row(project_id)
-        try:
-            return await asyncio.to_thread(files.list_dir, project["path"], path)
-        except (files.PathError, OSError) as exc:
-            raise HTTPException(400, str(exc)) from exc
+        src = files_source(project, source)
+        if src["kind"] == "device":
+            listing = await ask_device(src, "list", path=path)
+        else:
+            try:
+                listing = await asyncio.to_thread(files.list_dir, project["path"], path)
+            except (files.PathError, OSError) as exc:
+                raise HTTPException(400, str(exc)) from exc
+        return {**listing, "source": src}
 
     @app.get("/api/projects/{project_id}/file")
-    async def file_preview(project_id: int, path: str):
+    async def file_preview(project_id: int, path: str, source: str = "auto"):
         project = project_row(project_id)
-        try:
-            info = await asyncio.to_thread(files.preview, project["path"], path)
-        except (files.PathError, OSError) as exc:
-            raise HTTPException(400, str(exc)) from exc
-        token = auth.file_token(project_id)
-        info["raw_url"] = f"/files/{token}/{project_id}/{info['path']}"
-        info["base_url"] = f"/files/{token}/{project_id}/"
+        src = files_source(project, source)
+        if src["kind"] == "device":
+            info = await ask_device(src, "preview", path=path)
+        else:
+            try:
+                info = await asyncio.to_thread(files.preview, project["path"], path)
+            except (files.PathError, OSError) as exc:
+                raise HTTPException(400, str(exc)) from exc
+        base = file_base(project_id, src)
+        info["raw_url"] = base + str(info["path"])
+        info["base_url"] = base
+        info["source"] = src
         return info
 
     @app.get("/api/projects/{project_id}/diff")
-    async def diff(project_id: int, path: str, sha: str | None = None):
+    async def diff(project_id: int, path: str, sha: str | None = None, source: str = "auto"):
         project = project_row(project_id)
+        src = files_source(project, source)
+        if src["kind"] == "device":
+            answer = await ask_device(src, "diff", path=path, sha=sha)
+            return {"diff": str(answer.get("diff") or "")}
         try:
             files.resolve_inside(project["path"], path)
         except files.PathError as exc:
@@ -2218,6 +2333,24 @@ def create_app(cfg: Config | None = None) -> FastAPI:
             headers={"Content-Security-Policy": FILE_CSP, "Cache-Control": "private, max-age=60",
                      "Content-Disposition": "inline"},
         )
+
+    @app.get("/dfiles/{token}/{project_id}/{file_path:path}")
+    async def raw_device_file(token: str, project_id: int, file_path: str):
+        """A file of the project's copy on its device (relative links of an HTML page or Markdown work too)."""
+        if not auth.check_file_token(token, project_id):
+            raise HTTPException(404)
+        project = db.one("SELECT * FROM projects WHERE id = ?", (project_id,))
+        if project is None:
+            raise HTTPException(404)
+        src = files_source(project, "device")
+        try:
+            data, mime = await device_raw(src, file_path)
+        except HTTPException as exc:
+            return PlainTextResponse(str(exc.detail), status_code=exc.status_code if exc.status_code != 400 else 404,
+                                     headers={"Content-Security-Policy": FILE_CSP})
+        return Response(data, media_type=mime, headers={"Content-Security-Policy": FILE_CSP,
+                                                        "Cache-Control": "private, max-age=60",
+                                                        "Content-Disposition": "inline"})
 
     # ------------------------------------------------------------------ versions
     @app.get("/api/projects/{project_id}/versions")

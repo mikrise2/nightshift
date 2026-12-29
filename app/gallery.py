@@ -56,18 +56,30 @@ def list_images(root: Path) -> list[str]:
     return out
 
 
-def scan(root: str | Path, artifacts_dir: str = "", from_tasks: dict[str, dict] | None = None) -> dict[str, Any]:
-    """{"groups": [{"dir", "items": [{"path", "size", "task"?}]}], "recent": [...], "total"}"""
+def image_sizes(root: str | Path) -> list[list]:
+    """[[path, size]] of the project's pictures (the agent sends this for a device's copy)."""
     root = Path(root)
     if not root.is_dir():
-        return {"groups": [], "recent": [], "total": 0}
-    from_tasks = from_tasks or {}
-    groups: dict[str, list[dict]] = {}
+        return []
+    out = []
     for path in list_images(root):
         try:
-            size = (root / path).stat().st_size
+            out.append([path, (root / path).stat().st_size])
         except OSError:
             continue
+    return out
+
+
+def scan(root: str | Path, artifacts_dir: str = "", from_tasks: dict[str, dict] | None = None) -> dict[str, Any]:
+    """{"groups": [{"dir", "items": [{"path", "size", "task"?}]}], "recent": [...], "total"}"""
+    return group(image_sizes(root), artifacts_dir, from_tasks)
+
+
+def group(images: list, artifacts_dir: str = "", from_tasks: dict[str, dict] | None = None) -> dict[str, Any]:
+    from_tasks = from_tasks or {}
+    groups: dict[str, list[dict]] = {}
+    for entry in images[:MAX_IMAGES]:
+        path, size = str(entry[0]), entry[1]
         item: dict[str, Any] = {"path": path, "size": size}
         if path in from_tasks:
             item["task"] = from_tasks[path]

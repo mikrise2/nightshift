@@ -8,6 +8,10 @@ Everything a device needs comes from the server, so another computer works with 
 setup and nothing else: the project's git URL (cloned on first use), its .env (kept on the server), the
 material from claude.ai, the files attached to messages, and the Claude sessions (uploaded after every run,
 so a task can go on on another device or on the server).
+
+The server can ask an agent about its copy of a project too (``DeviceHub.ask``): a folder's listing, a file's
+preview or bytes, a diff, the pictures. That is how the Artifacts tab shows a project that lives only on a
+device (a game with big assets) without copying it to the server.
 """
 from __future__ import annotations
 
@@ -31,6 +35,8 @@ TOKEN_PREFIX = "nsd_"
 ONLINE_SECONDS = 75.0        # a device that hasn't asked for work for this long is offline
 LOST_SECONDS = 150.0         # a run whose device has been silent this long is given up (and goes on later)
 POLL_SECONDS = 25.0          # how long a poll waits for work before answering “nothing”
+ASK_SECONDS = 20.0           # how long the server waits for an agent's answer about its files
+ASK_RAW_SECONDS = 90.0       # ... and for a file's bytes (a slow uplink)
 SESSION_LIMIT = 200 * 1024 * 1024
 BUNDLE_LIMIT = 300 * 1024 * 1024
 NAME_RE = re.compile(r"^[^\x00-\x1f]{1,60}$")
@@ -40,7 +46,17 @@ CONTEXT_MARK = "{{NIGHTSHIFT_CONTEXT}}"
 UPLOADS_MARK = "{{NIGHTSHIFT_UPLOADS}}"
 
 # What goes into nightshift-agent.pyz: the agent and the stdlib-only modules it shares with the server.
-AGENT_MODULES = ("__init__.py", "i18n.py", "i18n_ru.py", "claude_cli.py", "gitops.py", "sessions.py", "agent.py")
+AGENT_MODULES = ("__init__.py", "i18n.py", "i18n_ru.py", "claude_cli.py", "gitops.py", "sessions.py", "files.py",
+                 "gallery.py", "agent.py")
+ASK_OPS = ("list", "preview", "raw", "diff", "images", "exists")
+
+
+class AskError(Exception):
+    """The device could not answer: it is offline, too slow, or answered with an error (the message says)."""
+
+    def __init__(self, message: str, status: int = 400):
+        super().__init__(message)
+        self.status = status
 
 
 def hash_token(token: str) -> str:
@@ -50,6 +66,11 @@ def hash_token(token: str) -> str:
 def folder_slug(name: str) -> str:
     slug = re.sub(r"[^A-Za-z0-9._-]+", "-", name.strip()).strip("-.")
     return slug[:80] or "project"
+
+
+def device_folder(pcfg: dict, project_name: str) -> str:
+    """The project's folder inside the device's projects folder."""
+    return str(pcfg.get("device_folder") or "").strip() or folder_slug(project_name)
 
 
 def build_agent_zip() -> bytes:
@@ -82,6 +103,8 @@ class DeviceHub:
         self._jobs: dict[int, list[dict]] = {}      # device id -> jobs not delivered yet
         self._stops: dict[int, dict[int, str]] = {} # device id -> run id -> interrupt | terminate | kill
         self._wakers: dict[int, asyncio.Event] = {}
+        self._asks: dict[int, list[dict]] = {}      # device id -> questions about files not delivered yet
+        self._answers: dict[str, tuple[int, asyncio.Future]] = {}  # question id -> (device id, its answer)
         self.on_change: Any = None                  # set by the app: a device came online / went away
 
     # ------------------------------------------------------------------ devices and tokens
@@ -106,7 +129,7 @@ class DeviceHub:
 
     def delete(self, device_id: int) -> None:
         self.db.run("DELETE FROM devices WHERE id = ?", (device_id,))
-        for store in (self.seen, self.running, self._jobs, self._stops):
+        for store in (self.seen, self.running, self._jobs, self._stops, self._asks):
             store.pop(device_id, None)
         waker = self._wakers.pop(device_id, None)
         if waker is not None:
@@ -196,6 +219,47 @@ class DeviceHub:
     def clear_stop(self, device_id: int, run_id: int) -> None:
         (self._stops.get(device_id) or {}).pop(run_id, None)
 
+    # ------------------------------------------------------------------ questions about the device's files
+    async def ask(self, device_id: int, op: str, timeout: float | None = None, **args: Any) -> Any:
+        """Asks the agent about its copy of a project; returns its answer (dict, or (bytes, mime) for raw)."""
+        if op not in ASK_OPS:
+            raise ValueError(op)
+        device = self.get(device_id)
+        if device is None:
+            raise AskError(tr("The device was removed"), 404)
+        if not self.online(device_id):
+            raise AskError(tr("The project's files are on the device “{name}”, and it is offline now", name=device["name"]), 409)
+        ask_id = secrets.token_urlsafe(12)
+        future: asyncio.Future = asyncio.get_running_loop().create_future()
+        self._answers[ask_id] = (device_id, future)
+        self._asks.setdefault(device_id, []).append({"id": ask_id, "op": op, **args})
+        self._wake(device_id)
+        wait = timeout if timeout is not None else (ASK_RAW_SECONDS if op == "raw" else ASK_SECONDS)
+        try:
+            answer = await asyncio.wait_for(future, wait)
+        except asyncio.TimeoutError:
+            old = device["agent_version"] and device["agent_version"] != __version__
+            raise AskError(tr("The device “{name}” did not answer in time", name=device["name"]) + (
+                " " + tr("(its agent is older than the server: it updates itself between tasks)") if old else ""), 504) from None
+        finally:
+            self._answers.pop(ask_id, None)
+            left = [a for a in self._asks.get(device_id) or [] if a["id"] != ask_id]
+            if left:
+                self._asks[device_id] = left
+            else:
+                self._asks.pop(device_id, None)
+        if isinstance(answer, dict) and answer.get("error"):
+            raise AskError(str(answer["error"])[:500], 400)
+        return answer
+
+    def answer(self, device_id: int, ask_id: str, answer: Any) -> bool:
+        """The agent's answer to a question; False when nobody waits for it any more."""
+        entry = self._answers.get(ask_id)
+        if entry is None or entry[0] != device_id or entry[1].done():
+            return False
+        entry[1].set_result(answer)
+        return True
+
     async def poll(self, device: dict, running: list[int], timeout: float = POLL_SECONDS) -> dict:
         """The agent's long poll: returns at once when there is a job or a stop, otherwise after timeout."""
         device_id = device["id"]
@@ -205,8 +269,9 @@ class DeviceHub:
             self.seen[device_id] = time.time()
             jobs = self._jobs.pop(device_id, None) or []
             stops = self.take_stops(device_id)
-            if jobs or stops or time.time() >= deadline:
-                return {"jobs": jobs, "stops": stops, "version": __version__}
+            asks = self._asks.pop(device_id, None) or []
+            if jobs or stops or asks or time.time() >= deadline:
+                return {"jobs": jobs, "stops": stops, "asks": asks, "version": __version__}
             waker = self._waker(device_id)
             waker.clear()
             try:
@@ -214,4 +279,4 @@ class DeviceHub:
             except asyncio.TimeoutError:
                 pass
             if self.get(device_id) is None:  # removed while waiting
-                return {"jobs": [], "stops": {}, "version": __version__}
+                return {"jobs": [], "stops": {}, "asks": [], "version": __version__}

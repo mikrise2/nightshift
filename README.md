@@ -350,6 +350,14 @@ slots or memory.
   it ran on (the folder inside it is the device's own);
 - *the material from claude.ai and the files attached to messages*: they come with each task.
 
+**The project's files on the Artifacts tab.** After a device pushes its commit, the server's own copy of the
+project is brought up to it (a fast-forward, only when that copy is clean; a folder the server doesn't have is
+never cloned, so big assets stay on the devices). For a project that lives only on a device (the server folder
+is empty or missing) the tab reads the files from the device itself: the agent answers with a folder's listing,
+a preview, a diff or the pictures, and a file's bytes (up to 15 MB) only when you open it; nothing is stored on
+the server. With a device in the project, the tab has a switch "Files from: server / device"; the device has to
+be online for it.
+
 If Nightshift restarts (a deploy) while a task runs on a device, the task goes on there and the new process
 picks it up. If the device itself goes away (shut down, no network) for more than a couple of minutes, the
 task goes back to the queue and continues in the same session when the device is back.

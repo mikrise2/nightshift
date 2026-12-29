@@ -114,6 +114,12 @@ def test_task_runs_on_a_device(live, env):
         # the auto-commit was pushed, so the server and other devices get it
         assert git(bare, "log", "-1", "--format=%s") == "Notes"
         assert "Nightshift task #" in git(bare, "log", "-1", "--format=%b")
+        # the server's clean copy is brought up to the push (the Artifacts tab sees the file)
+        server_copy = env["projects"] / "game"
+        deadline = time.time() + 20
+        while not (server_copy / "notes.md").is_file() and time.time() < deadline:
+            time.sleep(0.1)
+        assert (server_copy / "notes.md").is_file()
 
         # the log is on the site as for a run on the server
         entries = client.get(f"/api/runs/{run['id']}/log").json()["entries"]
@@ -135,6 +141,81 @@ def test_task_runs_on_a_device(live, env):
         assert (work / "more.md").is_file()
     finally:
         agent.stop.set()
+
+
+def test_project_files_are_read_from_its_device(live, env):
+    """A project that lives on a laptop (the server has an empty folder): the Artifacts tab asks the agent."""
+    client = live["client"]
+    r = client.post("/api/projects", json={"name": "game", "path": str(env["projects"] / "game"), "create": True})
+    assert r.status_code == 200, r.text
+    project_id = r.json()["id"]
+    device = client.post("/api/devices", json={"name": "MacBook"}).json()
+    client.patch(f"/api/projects/{project_id}", json={"config": {"device_id": device["id"]}})
+    base = f"/api/projects/{project_id}"
+
+    # the device is not connected: a clear error, and the pictures tab is just empty
+    r = client.get(f"{base}/tree")
+    assert r.status_code == 409 and "MacBook" in r.json()["detail"]
+    gal = client.get(f"{base}/gallery").json()
+    assert gal["total"] == 0 and "MacBook" in gal["error"] and gal["source"]["kind"] == "device"
+
+    laptop = env["tmp"] / "laptop"
+    work = make_repo(laptop / "game")
+    (work / "art").mkdir()
+    picture = b"\x89PNG\r\n\x1a\n" + b"\0" * 64
+    (work / "art" / "hero.png").write_bytes(picture)
+    (work / ".godot").mkdir()
+    (work / ".godot" / "cache.png").write_bytes(picture)
+    (work / "README.md").write_text("# demo\nchanged on the laptop\n")
+    agent = start_agent(live["base"], device["token"], laptop)
+    try:
+        deadline = time.time() + 10
+        while not client.get("/api/devices").json()["devices"][0]["online"] and time.time() < deadline:
+            time.sleep(0.1)
+        listing = client.get(f"{base}/tree").json()
+        assert listing["source"]["kind"] == "device" and listing["source"]["device_name"] == "MacBook"
+        assert {e["name"] for e in listing["entries"]} == {"art", ".godot", "README.md"}
+        assert [e["name"] for e in client.get(f"{base}/tree", params={"path": "art"}).json()["entries"]] == ["hero.png"]
+        assert client.get(f"{base}/tree", params={"path": "../.."}).status_code == 400
+
+        info = client.get(f"{base}/file", params={"path": "README.md"}).json()
+        assert info["kind"] == "markdown" and "changed on the laptop" in info["text"]
+        assert info["raw_url"].startswith("/dfiles/")
+        raw = client.get(info["base_url"] + "art/hero.png")
+        assert raw.status_code == 200 and raw.content == picture and raw.headers["content-type"] == "image/png"
+        assert client.get(info["base_url"] + "nope.txt").status_code == 404
+        assert "+changed on the laptop" in client.get(f"{base}/diff", params={"path": "README.md"}).json()["diff"]
+
+        gal = client.get(f"{base}/gallery").json()
+        assert gal["error"] is None and gal["base_url"].startswith("/dfiles/")
+        assert [i["path"] for g in gal["groups"] for i in g["items"]] == ["art/hero.png"]  # not the engine's cache
+        assert client.get(f"{base}/artifacts").json()["source"]["kind"] == "device"
+
+        # the server's own (empty) folder can still be chosen
+        assert client.get(f"{base}/tree", params={"source": "server"}).json()["entries"] == []
+    finally:
+        agent.stop.set()
+
+
+def test_fast_forward_only_a_clean_copy(env):
+    from app import gitops
+
+    source = make_repo(env["tmp"] / "src")
+    bare = env["tmp"] / "o.git"
+    subprocess.run(["git", "clone", "-q", "--bare", str(source), str(bare)], check=True)
+    copy, other = env["tmp"] / "copy", env["tmp"] / "other"
+    for target in (copy, other):
+        subprocess.run(["git", "clone", "-q", str(bare), str(target)], check=True)
+    assert gitops.fast_forward(copy) == "current"
+    (other / "a.txt").write_text("a")
+    subprocess.run(["git", "-C", str(other), "add", "-A"], check=True)
+    subprocess.run(["git", "-C", str(other), "-c", "user.name=T", "-c", "user.email=t@t", "commit", "-qm", "a"], check=True)
+    subprocess.run(["git", "-C", str(other), "push", "-q"], check=True)
+    (copy / "local.txt").write_text("mine")
+    assert gitops.fast_forward(copy) == "local changes" and not (copy / "a.txt").exists()
+    (copy / "local.txt").unlink()
+    assert gitops.fast_forward(copy) == "updated" and (copy / "a.txt").is_file()
+    assert gitops.fast_forward(env["tmp"] / "missing") == "not a repository"
 
 
 def test_stop_a_task_on_a_device(live, env):
