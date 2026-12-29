@@ -197,7 +197,12 @@ Logs and the command line stay in English.
    it can be cloned from git right away. The git box is needed for versions and auto-commits.
    A private repository needs an SSH key of the server in its Deploy keys. GitHub gives a deploy key to one
    repository only, so each one gets its own key and a Host alias in `~/.ssh/config` (`Host github-<name>`,
-   `HostName github.com`, `IdentityFile ~/.ssh/<name>_ed25519`). Any address works then: nobody can type a
+   `HostName github.com`, `IdentityFile ~/.ssh/<name>_ed25519`). The **Create access key** button in the form
+   does it for you: give the repository address (`git@github.com:user/repo.git`, an HTTPS link or just
+   `user/repo`), and it makes `~/.ssh/<repo>_ed25519`, adds `Host github-<repo>` to `~/.ssh/config`, shows the
+   public key with a link to the repository's Settings → Deploy keys and puts `github-<repo>:user/repo.git`
+   into the clone field; add the key there (with write access, so that tasks can push) and press
+   "Add project". An existing key and alias are reused. Any address works then: nobody can type a
    login, so an HTTPS address is retried over SSH, and a refused SSH address through every alias of its host
    and then over HTTPS (a laptop's credential helper, such as the macOS keychain, may have the login).
    A device gets the server's origin with the alias replaced by the real host (`git@github.com:…`).

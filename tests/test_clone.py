@@ -119,3 +119,68 @@ def test_real_clone_of_local_repo(tmp_path):
     assert gitops.init_repo(src) is None
     assert gitops.clone(str(src), tmp_path / "dst") is None
     assert (tmp_path / "dst" / ".git").is_dir()
+
+
+def test_github_repo(monkeypatch):
+    monkeypatch.setattr(gitops, "ssh_hostname", lambda a: "github.com" if a.startswith("github-") else a)
+    assert gitops.github_repo("https://github.com/me/repo.git") == ("me", "repo")
+    assert gitops.github_repo("git@github.com:me/my.repo.git") == ("me", "my.repo")
+    assert gitops.github_repo("github-repo:me/repo.git") == ("me", "repo")
+    assert gitops.github_repo("me/repo") == ("me", "repo")
+    assert gitops.github_repo("https://gitlab.com/me/repo") is None
+    assert gitops.github_repo("git@example.com:me/repo.git") is None
+    assert gitops.github_repo("") is None
+
+
+def _keygen(monkeypatch):
+    real = gitops.subprocess.run
+
+    def fake(cmd, **kw):
+        if cmd[0] == "ssh-keygen":
+            path = cmd[cmd.index("-f") + 1]
+            open(path, "w").write("PRIVATE")
+            open(path + ".pub", "w").write(f"ssh-ed25519 AAAA {cmd[cmd.index('-C') + 1]}\n")
+            return gitops.subprocess.CompletedProcess(cmd, 0, "", "")
+        return real(cmd, **kw)
+    monkeypatch.setattr(gitops.subprocess, "run", fake)
+
+
+def test_make_deploy_key(monkeypatch, tmp_path):
+    _keygen(monkeypatch)
+    ssh = tmp_path / ".ssh"
+    ssh.mkdir()
+    (ssh / "config").write_text("Host old\n  HostName example.com")
+    r = gitops.make_deploy_key("https://github.com/me/My_App.git", ssh)
+    assert r["alias"] == "github-my_app" and r["created"]
+    assert r["clone_url"] == "github-my_app:me/My_App.git"
+    assert r["settings_url"] == "https://github.com/me/My_App/settings/keys/new"
+    assert r["public_key"] == "ssh-ed25519 AAAA nightshift-my_app"
+    text = (ssh / "config").read_text()
+    assert "Host old\n  HostName example.com\n\n# Nightshift deploy key for me/My_App\nHost github-my_app\n" in text
+    assert f"IdentityFile {ssh / 'my_app_ed25519'}" in text
+    assert gitops.ssh_aliases("github.com", ssh / "config") == ["github-my_app"]
+    # again: reused, nothing appended
+    again = gitops.make_deploy_key("git@github.com:me/My_App.git", ssh)
+    assert not again["created"] and again["public_key"] == r["public_key"]
+    assert (ssh / "config").read_text() == text
+    # a repository of the same name of another owner gets its own alias
+    other = gitops.make_deploy_key("git@github.com:you/my_app.git", ssh)
+    assert other["alias"] == "github-you-my_app" and other["created"]
+    assert other["key_file"] == str(ssh / "you-my_app_ed25519")
+
+
+def test_make_deploy_key_rejects(tmp_path):
+    import pytest
+    with pytest.raises(ValueError):
+        gitops.make_deploy_key("https://gitlab.com/me/repo", tmp_path / ".ssh")
+
+
+def test_deploy_key_api(client, monkeypatch, tmp_path):
+    monkeypatch.setattr(gitops, "make_deploy_key", lambda url: {
+        "alias": "github-r", "created": True, "repo": "me/r", "public_key": "k", "clone_url": "github-r:me/r.git",
+        "settings_url": "https://github.com/me/r/settings/keys/new", "key_file": "/x"})
+    res = client.post("/api/projects/deploy-key", json={"url": "me/r"})
+    assert res.status_code == 200 and res.json()["clone_url"] == "github-r:me/r.git"
+    monkeypatch.setattr(gitops, "make_deploy_key", lambda url: (_ for _ in ()).throw(ValueError("bad")))
+    res = client.post("/api/projects/deploy-key", json={"url": "x"})
+    assert res.status_code == 400

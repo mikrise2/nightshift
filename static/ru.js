@@ -908,7 +908,15 @@ window.NIGHTSHIFT_RU = {
   "Add a device": "Добавить устройство",
   "Your computers can run tasks too: a big project (a Godot game, for example) lives and runs on the laptop, while the tasks, the logs and the results are here. Choose where a task runs in the task itself or as the project default. The .env, the Claude sessions and the material from claude.ai are kept on the server, so another computer works with just its token.": "Задачи могут выполнять и ваши компьютеры: большой проект (например, игра на Godot) живёт и запускается на ноутбуке, а задачи, логи и результаты — здесь. Где выполнять задачу, выбирается в самой задаче или по умолчанию для проекта. .env, сессии Claude и материалы из claude.ai хранятся на сервере, поэтому другому компьютеру хватит своего токена.",
   "Device added": "Устройство добавлено",
-  "Connect the device": "Подключите устройство"
+  "Connect the device": "Подключите устройство",
+  "A deploy key of its own for a private GitHub repository: a new SSH key on the server and a Host alias for it in ~/.ssh/config": "Отдельный ключ доступа (deploy key) для приватного репозитория на GitHub: новый SSH-ключ на сервере и Host-алиас для него в ~/.ssh/config",
+  "First give the repository address in \"Clone from git\"": "Сначала укажите адрес репозитория в поле «Клонировать из git»",
+  "Key {key_file} created, alias {alias} added to ~/.ssh/config.": "Ключ {key_file} создан, алиас {alias} добавлен в ~/.ssh/config.",
+  "Key {key_file} and alias {alias} are already there.": "Ключ {key_file} и алиас {alias} уже есть.",
+  "Add the public key to the repository: Settings → Deploy keys → Add deploy key (tick \"Allow write access\" so that tasks can push), then press \"Add project\": it clones through {clone_url}.": "Добавьте публичный ключ в репозиторий: Settings → Deploy keys → Add deploy key (отметьте «Allow write access», чтобы задачи могли делать push), затем нажмите «Добавить проект»: клонирование пойдёт через {clone_url}.",
+  "Open Deploy keys of {repo} ↗": "Открыть Deploy keys репозитория {repo} ↗",
+  "Create access key": "Создать ключ доступа",
+  "Private GitHub repository? The server needs a key of its own for it.": "Приватный репозиторий на GitHub? Серверу нужен отдельный ключ для него."
  },
  "plurals": {
   "branch": [

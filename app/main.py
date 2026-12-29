@@ -68,6 +68,10 @@ class ProjectIn(BaseModel):
     config: dict[str, Any] = Field(default_factory=dict)
 
 
+class DeployKeyIn(BaseModel):
+    url: str = Field(min_length=1, max_length=1000)
+
+
 class ProjectPatch(BaseModel):
     name: str | None = Field(default=None, max_length=200)
     description: str | None = Field(default=None, max_length=5000)
@@ -860,6 +864,19 @@ def create_app(cfg: Config | None = None) -> FastAPI:
         broker.publish("project", {"id": project_id})
         asyncio.create_task(run_health(project_row(project_id)))
         return {"id": project_id}
+
+    @app.post("/api/projects/deploy-key")
+    async def project_deploy_key(body: DeployKeyIn):
+        """A deploy key of its own for a GitHub repository and a Host alias for it in ~/.ssh/config."""
+        try:
+            result = await asyncio.to_thread(gitops.make_deploy_key, body.url)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        except OSError as exc:
+            raise HTTPException(500, tr("Can't write to ~/.ssh: {error}", error=exc)) from exc
+        if result["created"]:
+            activity.add(tr("Deploy key {alias} created for {repo}", alias=result["alias"], repo=result["repo"]), "info")
+        return result
 
     @app.get("/api/projects/discover")
     async def discover_projects():

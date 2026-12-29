@@ -336,6 +336,133 @@ def clone(url: str, dest: str | Path) -> str | None:
               error=last, tried=tried, alias=f"github-{Path(match.group(2)).stem.lower()}", path=match.group(2))
 
 
+_GITHUB_PATH = re.compile(r"^([\w.-]+)/([\w.-]+?)(?:\.git)?/?$")
+
+
+def github_repo(url: str) -> tuple[str, str] | None:
+    """(owner, repo) of a GitHub address: https://github.com/o/r, git@github.com:o/r.git, an ~/.ssh/config
+    alias of github.com (github-r:o/r.git) or just o/r. None for anything else."""
+    url = url.strip()
+    if not url:
+        return None
+    path = None
+    if match := _HTTPS_REPO.match(url):
+        path = match.group(2) if match.group(1) == "github.com" else None
+    elif match := _SSH_REPO.match(url):
+        path = match.group(2) if match.group(1).lower() == "github.com" else None
+    elif "://" not in url and (match := _SCP_REPO.match(url)):
+        path = match.group(3) if ssh_hostname(match.group(2)).lower() == "github.com" else None
+    elif "://" not in url and ":" not in url and "@" not in url:
+        path = url
+    match = _GITHUB_PATH.match(path or "")
+    if not match or match.group(2) in (".", ".."):
+        return None
+    return match.group(1), match.group(2)
+
+
+def _host_blocks(text: str) -> dict[str, dict[str, str]]:
+    """Host name → its options (lowercase keys) and the Nightshift marker above it, from an ~/.ssh/config."""
+    blocks: dict[str, dict[str, str]] = {}
+    current: list[dict[str, str]] = []
+    marker = ""
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("# Nightshift deploy key for "):
+            marker = stripped.removeprefix("# Nightshift deploy key for ").strip()
+            continue
+        parts = stripped.split(None, 1)
+        if len(parts) < 2 or parts[0].startswith("#"):
+            continue
+        key, value = parts[0].lower(), parts[1].strip()
+        if key in ("host", "match"):
+            current = []
+            if key == "host":
+                for name in value.split():
+                    current.append(blocks.setdefault(name, {"repo": marker}))
+            marker = ""
+        else:
+            for block in current:
+                block.setdefault(key, value)
+    return blocks
+
+
+def make_deploy_key(url: str, ssh_dir: Path | None = None) -> dict[str, Any]:
+    """A deploy key of its own for a GitHub repository: ~/.ssh/<slug>_ed25519 and a Host alias github-<slug> in
+    ~/.ssh/config (GitHub gives one key to one repository only). Reuses both when they are already there.
+    Returns the public key, the address to clone through the alias and the page where the key is added."""
+    repo = github_repo(url)
+    if not repo:
+        raise ValueError(tr("A GitHub repository address is needed, for example git@github.com:user/repo.git"))
+    owner, name = repo
+    full = f"{owner}/{name}"
+    ssh_dir = ssh_dir or Path.home() / ".ssh"
+    ssh_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    config = ssh_dir / "config"
+    try:
+        text = config.read_text(encoding="utf-8", errors="replace")
+    except FileNotFoundError:
+        text = ""
+    blocks = _host_blocks(text)
+
+    def clean(raw: str) -> str:
+        return re.sub(r"[^a-z0-9_-]+", "-", raw.lower()).strip("-") or "repo"
+
+    slug = clean(name)
+    existing = blocks.get(f"github-{slug}")
+    if existing and existing.get("repo") and existing["repo"].lower() != full.lower():
+        slug = clean(f"{owner}-{name}")  # the alias belongs to a repository of the same name of another owner
+        existing = blocks.get(f"github-{slug}")
+    alias = f"github-{slug}"
+    if existing and existing.get("hostname", "").lower() not in ("", "github.com"):
+        raise ValueError(tr("{alias} in ~/.ssh/config points at another host", alias=alias))
+    key_file = ssh_dir / f"{slug}_ed25519"
+    if existing and existing.get("identityfile"):
+        key_file = Path(os.path.expanduser(existing["identityfile"]))
+    created = False
+    if not key_file.exists():
+        try:
+            res = subprocess.run(
+                ["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", f"nightshift-{slug}", "-f", str(key_file)],
+                capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL, env=safe_env(),
+            )
+        except FileNotFoundError as exc:
+            raise ValueError(tr("ssh-keygen is not installed")) from exc
+        except subprocess.TimeoutExpired as exc:
+            raise ValueError(tr("ssh-keygen: timed out")) from exc
+        if res.returncode != 0:
+            raise ValueError(f"ssh-keygen: {(res.stderr or res.stdout).strip()[:500]}")
+        created = True
+    pub = Path(f"{key_file}.pub")
+    try:
+        public_key = pub.read_text(encoding="utf-8").strip()
+    except OSError:
+        try:
+            res = subprocess.run(["ssh-keygen", "-y", "-f", str(key_file)], capture_output=True, text=True,
+                                 timeout=30, stdin=subprocess.DEVNULL, env=safe_env())
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise ValueError(tr("Can't read the public key {path}", path=pub)) from exc
+        if res.returncode != 0:
+            raise ValueError(tr("Can't read the public key {path}", path=pub))
+        public_key = res.stdout.strip()
+    if not existing:
+        home = str(Path.home())
+        shown = str(key_file)
+        if shown.startswith(home + os.sep):
+            shown = "~" + shown[len(home):]
+        block = (f"# Nightshift deploy key for {full}\nHost {alias}\n    HostName github.com\n    User git\n"
+                 f"    IdentityFile {shown}\n    IdentitiesOnly yes\n")
+        sep = "" if not text or text.endswith("\n\n") else "\n" if text.endswith("\n") else "\n\n"
+        with config.open("a", encoding="utf-8") as fh:
+            fh.write(sep + block)
+        config.chmod(0o600)
+        _SSH_HOSTS.pop(alias, None)
+    return {
+        "alias": alias, "key_file": str(key_file), "public_key": public_key, "created": created,
+        "clone_url": f"{alias}:{full}.git", "repo": full,
+        "settings_url": f"https://github.com/{full}/settings/keys/new",
+    }
+
+
 # --------------------------------------------------------------------- history & releases
 
 def log(path: str | Path, rev_range: str | None = None, limit: int = 50) -> list[dict]:

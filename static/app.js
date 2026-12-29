@@ -1067,6 +1067,25 @@ function ProjectsView() {
     const clone = h('input', { type: 'text', placeholder: tr('git@github.com:user/repo.git (optional)') });
     const gitInit = h('input', { type: 'checkbox', checked: true });
     const submit = h('button', { class: 'primary', type: 'submit' }, tr('Add project'));
+    const keyBox = h('div');
+    const keyBtn = h('button', {
+      type: 'button', class: 'small',
+      title: tr('A deploy key of its own for a private GitHub repository: a new SSH key on the server and a Host alias for it in ~/.ssh/config'),
+      onclick: async () => {
+        if (!clone.value.trim()) { toast(tr('First give the repository address in "Clone from git"')); clone.focus(); return; }
+        keyBtn.disabled = true;
+        const r = await act(() => post('/api/projects/deploy-key', { url: clone.value }));
+        keyBtn.disabled = false;
+        if (!r) return;
+        clone.value = r.clone_url;
+        if (!name.value.trim()) name.value = r.repo.split('/').pop();
+        fill(keyBox, h('div', { class: 'col', style: 'gap:8px' },
+          h('div', { class: 'small' }, r.created ? tr('Key {key_file} created, alias {alias} added to ~/.ssh/config.', r) : tr('Key {key_file} and alias {alias} are already there.', r),
+            ' ', tr('Add the public key to the repository: Settings → Deploy keys → Add deploy key (tick "Allow write access" so that tasks can push), then press "Add project": it clones through {clone_url}.', r)),
+          copyBlock(r.public_key),
+          h('div', { class: 'row' }, h('a', { href: r.settings_url, target: '_blank', rel: 'noopener' }, tr('Open Deploy keys of {repo} ↗', r)))));
+      },
+    }, tr('Create access key'));
     const f = h('form', {
       class: 'card col', style: 'margin-bottom:18px',
       onsubmit: async e => {
@@ -1080,6 +1099,8 @@ function ProjectsView() {
     h('div', { class: 'card-head', style: 'margin-bottom:0' }, h('h3', {}, tr('New project'))),
     h('div', { class: 'form-grid' }, field(tr('Name'), name), field(tr('Folder on the server'), path, S.projectsRoot ? tr('Empty: a folder is created in the projects folder') : tr('An absolute path; the folder is created if it doesn\'t exist')),
       field(tr('Description'), description), field(tr('Clone from git'), clone, tr('If set, the folder must be empty'))),
+    h('div', { class: 'row wrap' }, h('span', { class: 'small muted grow' }, tr('Private GitHub repository? The server needs a key of its own for it.')), keyBtn),
+    keyBox,
     h('div', { class: 'row wrap' }, h('label', { class: 'check' }, gitInit, tr('Make a git repository (needed for versions and auto-commits)')), h('span', { class: 'spacer' }), submit));
     return f;
   }

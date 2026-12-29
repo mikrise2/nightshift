@@ -1098,6 +1098,20 @@ RU: dict[str, str] = {
         "Push после задачи не удался: {error}",
     "The device could not prepare the project: {error}":
         "Устройство не смогло подготовить проект: {error}",
+    "A GitHub repository address is needed, for example git@github.com:user/repo.git":
+        "Нужен адрес репозитория на GitHub, например git@github.com:user/repo.git",
+    "{alias} in ~/.ssh/config points at another host":
+        "{alias} в ~/.ssh/config указывает на другой хост",
+    "ssh-keygen is not installed":
+        "ssh-keygen не установлен",
+    "ssh-keygen: timed out":
+        "ssh-keygen: превышено время ожидания",
+    "Can't read the public key {path}":
+        "Не удалось прочитать публичный ключ {path}",
+    "Can't write to ~/.ssh: {error}":
+        "Не удалось записать в ~/.ssh: {error}",
+    "Deploy key {alias} created for {repo}":
+        "Создан ключ доступа {alias} для {repo}",
 }
 
 # Words with Russian plural forms for i18n.plural(): the English singular -> (one, few, many).
