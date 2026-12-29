@@ -885,8 +885,9 @@ def create_app(cfg: Config | None = None) -> FastAPI:
         projects = db.all("SELECT id, name, path FROM projects")
         folders: dict[str, dict] = {}
         home = str(Path.home())
+        links = session_links()
         for info in infos:
-            if not info.cwd or info.cwd == home or owner_project(info.cwd, projects):
+            if not info.cwd or info.cwd == home or session_project(info, projects, links.get(info.id)):
                 continue
             entry = folders.setdefault(info.cwd, {"path": info.cwd, "sessions": 0, "last": "", "kind": "sessions"})
             entry["sessions"] += 1
@@ -1446,19 +1447,41 @@ def create_app(cfg: Config | None = None) -> FastAPI:
 
     # ------------------------------------------------------------------ Claude Code sessions on this server
     def session_links() -> dict[str, dict]:
-        """Nightshift tasks that own a session, newest first per session."""
+        """Nightshift tasks that own a session, newest first per session. A session a run continued under another
+        task's id (a fork) is linked through the run, so it still has its project and device."""
         links: dict[str, dict] = {}
-        for row in db.all("SELECT id, project_id, session_id, status, title, interactive, origin, wait_reason, forced, question "
-                          "FROM tasks WHERE session_id IS NOT NULL ORDER BY id DESC"):
+        for row in db.all("SELECT t.id, t.project_id, t.session_id, t.status, t.title, t.interactive, t.origin, t.wait_reason, "
+                          "t.forced, t.question, t.device_id, d.name AS device_name FROM tasks t "
+                          "LEFT JOIN devices d ON d.id = t.device_id WHERE t.session_id IS NOT NULL ORDER BY t.id DESC"):
             links.setdefault(row["session_id"], row)
+        for row in db.all("SELECT r.session_id, r.project_id, r.device_id, d.name AS device_name FROM runs r "
+                          "LEFT JOIN devices d ON d.id = r.device_id WHERE r.session_id IS NOT NULL ORDER BY r.id DESC"):
+            link = links.get(row["session_id"])
+            if link is None:
+                links[row["session_id"]] = {"run_only": True, **row}
+            elif not link.get("device_id") and row["device_id"] and "run_device" not in link:
+                link["run_device"] = row  # the newest run of the session went on a device
         return links
+
+    def session_project(info, projects: list[dict], link: dict | None) -> dict | None:
+        """The project of a session: by its folder on the server, else by the task or run that made it (a session
+        from a device has the device's path inside), else by the folder under ~/.claude/projects it lies in."""
+        project = owner_project(info.cwd, projects)
+        if project is None and link:
+            project = next((p for p in projects if p["id"] == link["project_id"]), None)
+        if project is None and info.folder:
+            project = next((p for p in projects if project_folder_name(str(p["path"])) == info.folder), None)
+        return project
 
     def session_entry(info, projects: list[dict], links: dict[str, dict], running: dict[str, int]) -> dict:
         data = info.public()
-        project = owner_project(info.cwd, projects)
-        task = links.get(info.id)
+        link = links.get(info.id)
+        project = session_project(info, projects, link)
+        task = link if link and not link.get("run_only") else None
+        device = link if link and link.get("device_id") else (link or {}).get("run_device")
         data.update(
             project_id=project["id"] if project else None, project_name=project["name"] if project else None,
+            device_id=device["device_id"] if device else None, device_name=device["device_name"] if device else None,
             task_id=task["id"] if task else None, task_status=task["status"] if task else None,
             wait_reason=task["wait_reason"] if task else None, forced=bool(task and task["forced"]), running=info.id in running,
             question=json.loads(task["question"]) if task and task["question"] else None,
@@ -1468,7 +1491,8 @@ def create_app(cfg: Config | None = None) -> FastAPI:
 
     def pending_sessions(projects: list[dict], known: set[str], project_id: int | None) -> list[dict]:
         """Sessions created in Nightshift that have not started yet (no transcript so far)."""
-        rows = db.all("SELECT t.*, p.name AS project_name FROM tasks t JOIN projects p ON p.id = t.project_id "
+        rows = db.all("SELECT t.*, p.name AS project_name, d.name AS device_name FROM tasks t "
+                      "JOIN projects p ON p.id = t.project_id LEFT JOIN devices d ON d.id = t.device_id "
                       "WHERE t.origin = 'session' AND t.session_id IS NOT NULL ORDER BY t.id DESC LIMIT 200")
         result = []
         for row in rows:
@@ -1481,7 +1505,7 @@ def create_app(cfg: Config | None = None) -> FastAPI:
                 "project_id": row["project_id"], "project_name": row["project_name"], "task_id": row["id"],
                 "task_status": row["status"], "wait_reason": row["wait_reason"], "forced": bool(row["forced"]), "running": row["status"] == "running",
                 "pending": True, "cost_usd": None, "last_error": row["last_error"] or "", "git_branch": "",
-                "cwd_exists": True,
+                "cwd_exists": True, "device_id": row["device_id"], "device_name": row["device_name"],
             })
         return result
 
@@ -1610,13 +1634,19 @@ def create_app(cfg: Config | None = None) -> FastAPI:
         if task and task["status"] == "running":
             raise HTTPException(409, tr("Claude is still answering: wait for the end of the answer or stop it"))
         if body.fork or task is None:
-            project = project_row(task["project_id"]) if task else project_for_folder(info.cwd)
+            link = session_links().get(session_id)
+            device_id = task.get("device_id") if task else None
+            if task:
+                project = project_row(task["project_id"])
+            else:
+                found = session_project(info, db.all("SELECT * FROM projects WHERE archived = 0"), link)
+                project = found or project_for_folder(info.cwd)
+                device_id = (link or {}).get("device_id")
             cwd = info.cwd if info.cwd and info.cwd.rstrip("/") != project["path"].rstrip("/") else None
-            title = info.title if not body.fork else f"↳ {info.title}"
-            if task and task.get("device_id"):
+            if device_id or (cwd and not Path(cwd).is_dir()):
                 cwd = None  # the folder of a device session is on the device
-            task_id = new_session_task(project, title, info.first_prompt, "", "", session_id, cwd, "done",
-                                       task.get("device_id") if task else None)
+            title = info.title if not body.fork else f"↳ {info.title}"
+            task_id = new_session_task(project, title, info.first_prompt, "", "", session_id, cwd, "done", device_id)
         else:
             task_id = task["id"]
             db.update("tasks", task_id, interactive=1)

@@ -2313,6 +2313,7 @@ function sessionRow(s) {
   const preview = s.last_prompt && s.last_prompt !== s.title ? s.last_prompt : (s.first_prompt !== s.title ? s.first_prompt : '');
   const meta = [
     s.project_name ? h('span', {}, '📁 ', s.project_name) : (s.cwd ? h('span', { class: 'mono' }, s.cwd) : null),
+    s.device_id ? h('span', {}, '💻 ', s.device_name || deviceName(s.device_id)) : null,
     s.source ? h('span', {}, s.source) : null,
     s.model ? h('span', {}, s.model.replace(/^claude-/, '')) : null,
     s.prompts ? h('span', {}, tr('{prompts} msg.', { prompts: s.prompts })) : null,
@@ -2777,6 +2778,7 @@ function SessionView(id) {
         h('div', { class: 'grow', style: 'min-width:0' },
           h('div', { class: 'row', style: 'gap:10px' }, h('h1', { class: 'grow', style: 'min-width:0;overflow-wrap:anywhere' }, s.title), sessionStatus(s)),
           h('div', { class: 'sub row wrap', style: 'gap:4px 14px' },
+            s.device_id ? deviceBadge(s.device_name || deviceName(s.device_id)) : null,
             s.cwd ? h('span', { class: 'mono small' }, s.cwd) : null,
             s.git_branch && s.git_branch !== 'HEAD' ? h('span', { class: 'small' }, '⎇ ', s.git_branch) : null,
             s.source ? h('span', { class: 'small' }, s.source) : null,
@@ -2810,7 +2812,7 @@ function SessionView(id) {
     if (s.question && !s.running && s.task_status !== 'queued') list.push(questionCard(s.question,
       text => act(() => post(`/api/sessions/${id}/message`, { text }), tr('Answer sent')), refresh, tr('Your own answer: a normal message below.')));
     if (s.last_error && !s.running) list.push(h('div', { class: 'callout err small', style: 'white-space:pre-wrap' }, s.last_error));
-    if (!s.cwd_exists && s.cwd && !s.pending) list.push(h('div', { class: 'callout warn small' }, tr('This session\'s folder is not on the server: it can\'t be continued from here.')));
+    if (!s.cwd_exists && s.cwd && !s.pending && !s.device_id) list.push(h('div', { class: 'callout warn small' }, tr('This session\'s folder is not on the server: it can\'t be continued from here.')));
     fill(notices, list.length ? list : null);
     notices.style.marginBottom = list.length ? '14px' : '0';
   }
@@ -2842,7 +2844,7 @@ function SessionView(id) {
   function renderComposer() {
     const s = info;
     const busy = s.running || ['queued', 'paused'].includes(s.task_status);
-    const blocked = !s.pending && s.cwd && !s.cwd_exists;
+    const blocked = !s.pending && s.cwd && !s.cwd_exists && !s.device_id;
     const text = h('textarea', { rows: 3, value: draft, placeholder: busy ? tr('You can type the next message: it can be sent when Claude finishes') : tr('Message to Claude…  Ctrl+Enter sends') });
     text.addEventListener('input', () => { draft = text.value; });
     const fork = h('input', { type: 'checkbox' });

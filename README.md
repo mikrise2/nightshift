@@ -346,7 +346,8 @@ slots or memory.
   set there) before every task on a device and added to `.git/info/exclude`, so it never gets into a commit.
   If the file on the device was different, the old one is saved in `<dir>/.nightshift/env-backups/`;
 - *the Claude sessions*: after every run the agent uploads the session to the server. A follow-up goes on in
-  the same session on any device, and the session is visible on the Sessions page;
+  the same session on any device, and the session is visible on the Sessions page in its project, with the device
+  it ran on (the folder inside it is the device's own);
 - *the material from claude.ai and the files attached to messages*: they come with each task.
 
 If Nightshift restarts (a deploy) while a task runs on a device, the task goes on there and the new process

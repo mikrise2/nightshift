@@ -206,6 +206,56 @@ def test_device_tokens_and_access(client, env):
     assert device["token"] not in json.dumps(client.get("/api/devices").json())
 
 
+def test_device_session_belongs_to_its_project(client, env):
+    """A session the agent uploads has the device's folder inside: it is still shown in its project, with the device."""
+    import gzip
+
+    path = make_repo(env["projects"] / "demo")
+    project_id = client.post("/api/projects", json={"name": "demo", "path": str(path)}).json()["id"]
+    device = client.post("/api/devices", json={"name": "MacBook"}).json()
+    db = client.app.state.db
+    main_id, fork_id = "11111111-2222-3333-4444-555555555555", "66666666-7777-8888-9999-000000000000"
+    task_id = client.post(f"/api/projects/{project_id}/tasks", json={"prompt": "x", "device_id": device["id"]}).json()["id"]
+    db.update("tasks", task_id, session_id=main_id, status="done")
+    runs = [db.insert("runs", task_id=task_id, project_id=project_id, kind="start", status="success", session_id=sid,
+                      device_id=device["id"], started_at="2026-01-01T00:00:00Z") for sid in (main_id, fork_id)]
+    anon = httpx.Client(transport=client._transport, base_url=str(client.base_url), headers={"X-Nightshift": "1"})
+    bearer = {"Authorization": f"Bearer {device['token']}"}
+    for run_id, sid in zip(runs, (main_id, fork_id)):
+        lines = [{"type": "user", "cwd": "/Users/me/nightshift/demo", "sessionId": sid, "timestamp": "2026-01-01T00:00:00Z",
+                  "message": {"role": "user", "content": f"hello from the laptop {sid[:4]}"}}]
+        body = gzip.compress("".join(json.dumps(line) + "\n" for line in lines).encode())
+        r = anon.put(f"/api/agent/sessions/{sid}?run_id={run_id}", content=body, headers=bearer)
+        assert r.status_code == 200, r.text
+
+    sessions = {s["id"]: s for s in client.get("/api/sessions").json()["sessions"]}
+    for sid in (main_id, fork_id):
+        assert sessions[sid]["project_id"] == project_id and sessions[sid]["project_name"] == "demo"
+        assert sessions[sid]["device_id"] == device["id"] and sessions[sid]["device_name"] == "MacBook"
+        assert sessions[sid]["cwd"] == "/Users/me/nightshift/demo"
+    assert sessions[main_id]["task_id"] == task_id and sessions[fork_id]["task_id"] is None
+    assert [s["id"] for s in client.get(f"/api/sessions?project_id={project_id}").json()["sessions"]] != []
+    card = client.get(f"/api/sessions/{main_id}").json()["session"]
+    assert card["project_id"] == project_id and card["device_name"] == "MacBook"
+
+    # a session in the project's folder under ~/.claude/projects without a task is in the project too
+    from app.sessions import project_folder_name
+
+    stray = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+    folder = env["claude_home"] / "projects" / project_folder_name(str(path))
+    (folder / f"{stray}.jsonl").write_text(json.dumps({"type": "user", "cwd": "/Users/me/elsewhere", "sessionId": stray,
+                                                       "message": {"role": "user", "content": "hi"}}) + "\n")
+    card = client.get(f"/api/sessions/{stray}").json()["session"]
+    assert card["project_id"] == project_id and card["device_id"] is None
+
+    # continuing the forked session goes to the device, in the project, not to a folder on the server
+    db.update("tasks", task_id, session_id=None)
+    r = client.post(f"/api/sessions/{fork_id}/message", json={"text": "go on"})
+    assert r.status_code == 200, r.text
+    task = client.get(f"/api/tasks/{r.json()['task_id']}").json()["task"]
+    assert task["project_id"] == project_id and task["device_id"] == device["id"] and not task["cwd"]
+
+
 def test_agent_package_runs(client, env, tmp_path):
     data = client.get("/api/agent/download").content
     pyz = tmp_path / "dl" / "nightshift-agent.pyz"
