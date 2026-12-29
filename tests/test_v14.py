@@ -383,9 +383,17 @@ def test_stopped_run_reported_as_success_is_not_done(client, env):
 def test_single_run_that_stalls_the_service_is_stopped(client, env, monkeypatch):
     sched = client.app.state.scheduler
     pid, _ = create_project(client, env, "starve")
-    task_id = client.post(f"/api/projects/{pid}/tasks", json={"prompt": "TURNS:40 SLOW:0.5 heavy tests", "queue": True}).json()["id"]
+    # long enough (~80 s) not to end on its own on a loaded machine; the stop cuts it within a turn
+    task_id = client.post(f"/api/projects/{pid}/tasks", json={"prompt": "TURNS:40 SLOW:2 heavy tests", "queue": True}).json()["id"]
     wait_for(client, task_id, {"running"})
-    run_id = sched.handles[task_id].run_id
+    handle = sched.handles[task_id]
+    # A run stalls after it has started working: before the CLI's init line there is no session to resume
+    # (a slow start on a loaded machine), and the task would be requeued from scratch instead.
+    deadline = time.time() + 30
+    while not handle.saw_init and time.time() < deadline:
+        time.sleep(0.1)
+    assert handle.saw_init and not handle.stop_mode
+    run_id = handle.run_id
     # a “test database” the run started, in its own session like pg_ctl's postgres
     env_mark = dict(os.environ, **{memguard.RUN_MARK: str(run_id)})
     tool = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"], env=env_mark, start_new_session=True)
