@@ -229,6 +229,34 @@ def test_agent_package_runs(client, env, tmp_path):
         assert oct((home / "agent.json").stat().st_mode & 0o777) == "0o600"
 
 
+def test_agent_package_works_on_python_3_9():
+    """The agent runs on the computer's own python3: on macOS that is 3.9, while the server has a newer one.
+
+    ast with feature_version=(3, 9) refuses newer syntax (match, except*, parenthesized with-items...). An
+    annotation like `str | None` parses on 3.9 but fails when the def runs, unless annotations stay strings."""
+    import ast
+    import io
+
+    from app.devices import build_agent_zip
+
+    archive = zipfile.ZipFile(io.BytesIO(build_agent_zip()))
+    sources = [name for name in archive.namelist() if name.endswith(".py")]
+    assert "__main__.py" in sources and "app/agent.py" in sources
+    for name in sources:
+        text = archive.read(name).decode("utf-8")
+        try:
+            tree = ast.parse(text, filename=name, feature_version=(3, 9))
+        except SyntaxError as exc:
+            raise AssertionError(f"{name}: not Python 3.9 syntax: {exc}") from exc
+        lazy = any(isinstance(node, ast.ImportFrom) and node.module == "__future__"
+                   and any(alias.name == "annotations" for alias in node.names) for node in tree.body)
+        annotations = [node.returns for node in ast.walk(tree) if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))]
+        annotations += [node.annotation for node in ast.walk(tree) if isinstance(node, (ast.arg, ast.AnnAssign))]
+        unions = [ann.lineno for ann in annotations if ann is not None
+                  and any(isinstance(n, ast.BinOp) and isinstance(n.op, ast.BitOr) for n in ast.walk(ann))]
+        assert lazy or not unions, f"{name}: `X | Y` annotations need `from __future__ import annotations` on 3.9 (lines {sorted(set(unions))})"
+
+
 def test_project_env_and_device_settings(client, env):
     path = make_repo(env["projects"] / "demo")
     project_id = client.post("/api/projects", json={"name": "demo", "path": str(path)}).json()["id"]
