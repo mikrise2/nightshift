@@ -92,6 +92,7 @@ class RunSpec:
     max_budget_usd: float = 0.0
     add_dirs: list[str] = field(default_factory=list)
     fork: bool = False                   # with resume: continue in a new session (--fork-session)
+    mcp_configs: list[str] = field(default_factory=list)  # extra MCP servers (files or JSON), e.g. a device's screen
 
 
 def build_command(binary: str, spec: RunSpec, cli_version: tuple[int, ...] | None) -> tuple[list[str], str | None]:
@@ -123,6 +124,8 @@ def build_command(binary: str, spec: RunSpec, cli_version: tuple[int, ...] | Non
         args += ["--append-system-prompt", _arg(spec.append_prompt.strip())]
     for directory in spec.add_dirs:
         args += ["--add-dir", _arg(directory)]
+    for config in spec.mcp_configs:
+        args += ["--mcp-config", _arg(config)]
     if spec.allowed_tools:
         args += ["--allowedTools", *(_arg(t) for t in spec.allowed_tools)]
     if spec.disallowed_tools:

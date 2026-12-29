@@ -936,7 +936,24 @@ window.NIGHTSHIFT_RU = {
   "A question about this session: Claude answers in a branch-off and changes nothing": "Вопрос об этой сессии: Claude ответит в ответвлении и ничего не изменит",
   "The question goes to Claude: the answer opens as soon as it starts": "Вопрос отправлен Claude: ответ откроется, как только начнётся",
   "Claude answers with this conversation in its context, in a new session, and changes nothing; this session stays as it is": "Claude ответит в новой сессии, помня весь этот разговор, и ничего не изменит; эта сессия останется как есть",
-  "❓ Ask about this session": "❓ Спросить об этой сессии"
+  "❓ Ask about this session": "❓ Спросить об этой сессии",
+  "See the screen of the device and control it": "Смотреть экран устройства и управлять им",
+  "🖥 Screen": "🖥 Экран",
+  "Allow seeing and controlling the screen of “{name}”? You will be able to watch it and click and type on it here, and Claude in tasks on this device will be able to take screenshots and use the mouse and the keyboard.": "Разрешить видеть экран «{name}» и управлять им? Вы сможете смотреть на него, кликать и печатать здесь, а Claude в задачах на этом устройстве — делать снимки экрана и пользоваться мышью и клавиатурой.",
+  "Screen: see it and control the mouse and keyboard (here and by Claude in tasks)": "Экран: видеть его и управлять мышью и клавиатурой (здесь и Claude в задачах)",
+  "Click to focus: then the keys you press go to the device": "Кликните, чтобы клавиши, которые вы нажимаете, шли на устройство",
+  "Screen": "Экран",
+  "Text to type on the device": "Текст, который напечатать на устройстве",
+  "Updated {time}": "Обновлено в {time}",
+  "Click, double-click, right-click, drag and scroll on the picture. Click it once, and the keys you press go to the device.": "Кликайте, делайте двойной и правый клик, перетаскивайте и прокручивайте прямо на картинке. После клика по ней нажатые клавиши идут на устройство.",
+  "← Devices": "← Устройства",
+  "Live": "Вживую",
+  "Refresh": "Обновить",
+  "Press": "Нажать",
+  "A shortcut: modifiers ctrl, shift, alt, cmd (the Windows key on Windows) and a key": "Сочетание: модификаторы ctrl, shift, alt, cmd (на Windows — клавиша Windows) и клавиша",
+  "Device not found": "Устройство не найдено",
+  "Screen control is off": "Управление экраном выключено",
+  "Turn it on for this device in Settings → Devices.": "Включите его для этого устройства в «Настройки → Устройства»."
  },
  "plurals": {
   "branch": [

@@ -47,8 +47,10 @@ UPLOADS_MARK = "{{NIGHTSHIFT_UPLOADS}}"
 
 # What goes into nightshift-agent.pyz: the agent and the stdlib-only modules it shares with the server.
 AGENT_MODULES = ("__init__.py", "i18n.py", "i18n_ru.py", "claude_cli.py", "gitops.py", "sessions.py", "files.py",
-                 "gallery.py", "agent.py")
-ASK_OPS = ("list", "preview", "raw", "diff", "images", "exists")
+                 "gallery.py", "screen.py", "agent.py")
+ASK_OPS = ("list", "preview", "raw", "diff", "images", "exists", "screen", "input")
+SCREEN_OPS = ("screen", "input")
+ASK_SCREEN_SECONDS = 45.0    # a screenshot or a click: PowerShell on Windows starts slowly
 
 
 class AskError(Exception):
@@ -127,6 +129,13 @@ class DeviceHub:
             raise ValueError(tr("Give the device a name (up to 60 characters)"))
         self.db.update("devices", device_id, name=name)
 
+    def set_screen(self, device_id: int, allowed: bool) -> None:
+        self.db.update("devices", device_id, screen=1 if allowed else 0)
+
+    def screen_allowed(self, device_id: int | None) -> bool:
+        device = self.get(device_id)
+        return bool(device and device.get("screen"))
+
     def delete(self, device_id: int) -> None:
         self.db.run("DELETE FROM devices WHERE id = ?", (device_id,))
         for store in (self.seen, self.running, self._jobs, self._stops, self._asks):
@@ -164,7 +173,7 @@ class DeviceHub:
             for key in ("platform", "root", "agent_version", "claude_version"):
                 if isinstance(info.get(key), str):
                     fields[key] = info[key][:500]
-            extra = {k: info[k] for k in ("hostname", "python", "git", "claude_auth") if k in info}
+            extra = {k: info[k] for k in ("hostname", "python", "git", "claude_auth", "screen") if k in info}
             fields["info"] = json.dumps(extra, ensure_ascii=False)[:4000]
         self.db.update("devices", device["id"], **fields)
         if not was_online and self.on_change is not None:
@@ -181,7 +190,7 @@ class DeviceHub:
             "created_at": device["created_at"], "last_seen": device["last_seen"],
             "online": self.online(device["id"]), "info": info,
             "outdated": bool(device["agent_version"]) and device["agent_version"] != __version__,
-            "running": (busy or {}).get(device["id"]),
+            "running": (busy or {}).get(device["id"]), "screen": bool(device.get("screen")),
         }
 
     def list(self) -> list[dict]:
@@ -228,13 +237,16 @@ class DeviceHub:
         if device is None:
             raise AskError(tr("The device was removed"), 404)
         if not self.online(device_id):
+            if op in SCREEN_OPS:
+                raise AskError(tr("The device “{name}” is offline now", name=device["name"]), 409)
             raise AskError(tr("The project's files are on the device “{name}”, and it is offline now", name=device["name"]), 409)
         ask_id = secrets.token_urlsafe(12)
         future: asyncio.Future = asyncio.get_running_loop().create_future()
         self._answers[ask_id] = (device_id, future)
         self._asks.setdefault(device_id, []).append({"id": ask_id, "op": op, **args})
         self._wake(device_id)
-        wait = timeout if timeout is not None else (ASK_RAW_SECONDS if op == "raw" else ASK_SECONDS)
+        wait = timeout if timeout is not None else (
+            ASK_RAW_SECONDS if op == "raw" else ASK_SCREEN_SECONDS if op in SCREEN_OPS else ASK_SECONDS)
         try:
             answer = await asyncio.wait_for(future, wait)
         except asyncio.TimeoutError:

@@ -646,6 +646,7 @@ async function route() {
   else if (parts[0] === 'p' && parts[1]) view = ProjectView(Number(parts[1]), parts[2] || 'tasks', params);
   else if (parts[0] === 't' && parts[1]) view = TaskView(Number(parts[1]));
   else if (parts[0] === 'settings') view = SettingsView();
+  else if (parts[0] === 'screen' && parts[1]) view = ScreenView(Number(parts[1]));
   else view = { el: empty(tr('Page not found'), '') };
   S.view = view;
   fill(content, view.el);
@@ -3293,6 +3294,184 @@ function agentCommands(token) {
     copyBlock(win));
 }
 
+/** The device's “screen control” switch, with what its agent said about the tools it has. */
+function screenToggle(d) {
+  const box = h('input', { type: 'checkbox', checked: !!d.screen, onchange: async () => {
+    if (box.checked && !confirm(tr('Allow seeing and controlling the screen of “{name}”? You will be able to watch it and click and type on it here, and Claude in tasks on this device will be able to take screenshots and use the mouse and the keyboard.', { name: d.name }))) { box.checked = false; return; }
+    if (!(await act(() => patch(`/api/devices/${d.id}`, { screen: box.checked })))) box.checked = !box.checked;
+    refreshDevicesSoon();
+  } });
+  const probe = (d.info || {}).screen;
+  const note = probe && d.screen ? (probe.ok ? probe.note : probe.error) : null;
+  return h('div', { class: 'col', style: 'gap:2px;margin-top:6px' },
+    h('label', { class: 'check small' }, box, tr('Screen: see it and control the mouse and keyboard (here and by Claude in tasks)')),
+    note ? h('div', { class: `tiny ${probe.ok ? 'faint' : 'warn-text'}`, style: 'overflow-wrap:anywhere' }, note) : null);
+}
+
+/** Key names the agent understands, from a browser keyboard event (null for a lone modifier). */
+function keyCombo(e) {
+  const named = { Enter: 'enter', Escape: 'escape', Tab: 'tab', Backspace: 'backspace', Delete: 'delete', Home: 'home', End: 'end',
+    PageUp: 'pageup', PageDown: 'pagedown', ArrowLeft: 'left', ArrowRight: 'right', ArrowUp: 'up', ArrowDown: 'down', Insert: 'insert', ' ': 'space' };
+  if (['Shift', 'Control', 'Alt', 'Meta', 'CapsLock', 'Dead', 'Unidentified', 'Process'].includes(e.key)) return null;
+  let key = named[e.key] || (/^F\d{1,2}$/.test(e.key) ? e.key.toLowerCase() : e.key);
+  const mods = [e.ctrlKey && 'ctrl', e.altKey && 'alt', e.shiftKey && 'shift', e.metaKey && 'cmd'].filter(Boolean);
+  if (mods.some(m => m !== 'shift')) {
+    // with a modifier the layout doesn't matter: ctrl+c is the same key in any language
+    if (/^Key[A-Z]$/.test(e.code)) key = e.code.slice(3).toLowerCase();
+    else if (/^Digit\d$/.test(e.code)) key = e.code.slice(5);
+  }
+  if (key.length === 1 && !mods.some(m => m !== 'shift')) return { text: key };
+  return { keys: [...mods, key].join('+') };
+}
+
+/* The screen of a device: a picture refreshed while the page is open; clicks, scrolling and keys go to the device. */
+function ScreenView(id) {
+  let closed = false, live = true, timer = null, url = null, busy = false, chain = Promise.resolve();
+  let typed = '', typeTimer = null, clickTimer = null, lastClick = null, down = null, wheel = { dx: 0, dy: 0, at: null, timer: null };
+  const img = h('img', { class: 'screen-img', alt: '', draggable: 'false' });
+  const stage = h('div', { class: 'screen-stage', tabindex: '0', title: tr('Click to focus: then the keys you press go to the device') }, img);
+  const status = h('span', { class: 'tiny muted' });
+  const title = h('h1', {}, tr('Screen'));
+  const liveBox = h('input', { type: 'checkbox', checked: true, onchange: () => { live = liveBox.checked; if (live) shot(); } });
+  const size = select([['1280', '1280 px'], ['1600', '1600 px'], ['1920', '1920 px'], ['2560', '2560 px']], '1600', { onchange: () => shot(true) });
+  const text = h('input', { type: 'text', placeholder: tr('Text to type on the device') });
+  const combo = h('input', { type: 'text', class: 'mono', placeholder: 'ctrl+s, cmd+tab, alt+f4', style: 'width:180px' });
+
+  const point = e => {
+    const r = img.getBoundingClientRect();
+    return { x: Math.min(1, Math.max(0, (e.clientX - r.left) / r.width)), y: Math.min(1, Math.max(0, (e.clientY - r.top) / r.height)) };
+  };
+  function send(action) {
+    chain = chain.then(() => post(`/api/devices/${id}/input`, action)).catch(e => toast(e.message, 'err'))
+      .then(() => { if (!live) setTimeout(() => shot(true), 350); });
+    return chain;
+  }
+  function flushTyped() {
+    clearTimeout(typeTimer);
+    if (typed) { const t = typed; typed = ''; send({ action: 'type', text: t }); }
+  }
+
+  async function shot(now) {
+    if (closed) return;
+    if (busy) return;
+    clearTimeout(timer);
+    busy = true;
+    try {
+      const res = await fetch(`/api/devices/${id}/screen?max_side=${size.value}`, { credentials: 'same-origin', headers: { 'X-Nightshift': '1' } });
+      if (res.status === 401) { showLogin(); closed = true; return; }
+      if (!res.ok) {
+        let detail = tr('Error {status}', { status: res.status });
+        try { detail = (await res.json()).detail || detail; } catch (_) { /* not JSON */ }
+        fill(status, h('span', { class: 'warn-text' }, detail));
+      } else {
+        const blob = await res.blob();
+        if (closed) return;
+        const old = url;
+        url = URL.createObjectURL(blob);
+        img.src = url;
+        if (old) setTimeout(() => URL.revokeObjectURL(old), 1000);
+        fill(status, tr('Updated {time}', { time: new Date().toLocaleTimeString() }));
+      }
+    } catch (e) {
+      fill(status, h('span', { class: 'warn-text' }, e.message));
+    } finally {
+      busy = false;
+      if (live && !closed) timer = setTimeout(shot, document.hidden ? 4000 : now === true ? 300 : 700);
+    }
+  }
+
+  img.addEventListener('pointerdown', e => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    stage.focus();
+    down = point(e);
+  });
+  img.addEventListener('pointerup', e => {
+    if (e.button !== 0 || !down) return;
+    const p = point(e), start = down;
+    down = null;
+    flushTyped();
+    if (Math.hypot(p.x - start.x, p.y - start.y) > 0.01) { send({ action: 'drag', x: start.x, y: start.y, x2: p.x, y2: p.y }); return; }
+    // a second click soon after and close by is a double-click (two separate clicks would arrive too late for the OS)
+    if (clickTimer && lastClick && Math.hypot(p.x - lastClick.x, p.y - lastClick.y) < 0.01) {
+      clearTimeout(clickTimer); clickTimer = null; lastClick = null;
+      send({ action: 'double', x: p.x, y: p.y });
+      return;
+    }
+    lastClick = p;
+    clickTimer = setTimeout(() => { clickTimer = null; lastClick = null; send({ action: 'click', x: p.x, y: p.y }); }, 260);
+  });
+  img.addEventListener('pointercancel', () => { down = null; });
+  img.addEventListener('contextmenu', e => { e.preventDefault(); const p = point(e); flushTyped(); send({ action: 'right', x: p.x, y: p.y }); });
+  img.addEventListener('auxclick', e => { if (e.button === 1) { e.preventDefault(); const p = point(e); send({ action: 'middle', x: p.x, y: p.y }); } });
+  img.addEventListener('wheel', e => {
+    e.preventDefault();
+    wheel.dx += e.deltaX; wheel.dy += e.deltaY; wheel.at = point(e);
+    if (wheel.timer) return;
+    wheel.timer = setTimeout(() => {
+      const step = v => (Math.abs(v) < 1 ? 0 : Math.sign(v) * Math.max(1, Math.round(Math.abs(v) / 100)));
+      const dx = step(wheel.dx), dy = step(wheel.dy), at = wheel.at;
+      wheel = { dx: 0, dy: 0, at: null, timer: null };
+      if (dx || dy) send({ action: 'scroll', x: at.x, y: at.y, dx: Math.max(-50, Math.min(50, dx)), dy: Math.max(-50, Math.min(50, dy)) });
+    }, 150);
+  }, { passive: false });
+  stage.addEventListener('keydown', e => {
+    const k = keyCombo(e);
+    if (!k) return;
+    e.preventDefault();
+    if (k.text !== undefined) {
+      typed += k.text;
+      clearTimeout(typeTimer);
+      typeTimer = setTimeout(flushTyped, 300);
+      return;
+    }
+    flushTyped();
+    send({ action: 'key', keys: k.keys });
+  });
+
+  const keyBtn = (label, keys, hint) => h('button', { class: 'small', type: 'button', title: hint || keys, onclick: () => { flushTyped(); send({ action: 'key', keys }); } }, label);
+  const el = h('div', {},
+    h('div', { class: 'page-head' }, h('div', { class: 'grow' }, title,
+      h('div', { class: 'sub' }, tr('Click, double-click, right-click, drag and scroll on the picture. Click it once, and the keys you press go to the device.'))),
+      h('a', { class: 'btn small', href: '#/settings' }, tr('← Devices'))),
+    h('div', { class: 'card col', style: 'gap:10px' },
+      h('div', { class: 'row wrap', style: 'gap:10px' },
+        h('label', { class: 'check small' }, liveBox, tr('Live')),
+        h('button', { class: 'small', type: 'button', onclick: () => shot(true) }, tr('Refresh')),
+        h('div', { style: 'width:120px' }, size),
+        h('span', { class: 'spacer' }), status),
+      stage,
+      h('div', { class: 'row wrap', style: 'gap:6px' },
+        keyBtn('Esc', 'escape'), keyBtn('Tab', 'tab'), keyBtn('Enter', 'enter'), keyBtn('⌫', 'backspace'), keyBtn('Del', 'delete'),
+        keyBtn('←', 'left'), keyBtn('↑', 'up'), keyBtn('↓', 'down'), keyBtn('→', 'right'),
+        keyBtn('PgUp', 'pageup'), keyBtn('PgDn', 'pagedown'), keyBtn('Home', 'home'), keyBtn('End', 'end')),
+      h('form', { class: 'row wrap', style: 'gap:6px', onsubmit: e => { e.preventDefault(); if (text.value) { send({ action: 'type', text: text.value }); text.value = ''; } } },
+        h('div', { class: 'grow', style: 'min-width:200px' }, text), h('button', { class: 'small', type: 'submit' }, tr('Type'))),
+      h('form', { class: 'row wrap', style: 'gap:6px', onsubmit: e => { e.preventDefault(); if (combo.value.trim()) send({ action: 'key', keys: combo.value.trim() }); } },
+        combo, h('button', { class: 'small', type: 'submit' }, tr('Press')),
+        h('span', { class: 'tiny faint' }, tr('A shortcut: modifiers ctrl, shift, alt, cmd (the Windows key on Windows) and a key')))));
+
+  async function load() {
+    await refreshDevices();
+    const d = (S.devices || []).find(x => x.id === id);
+    if (!d) { fill(el, empty(tr('Device not found'), '')); closed = true; return; }
+    fill(title, tr('Screen'), ': 💻 ', d.name);
+    if (!d.screen) {
+      fill(stage, empty(tr('Screen control is off'), tr('Turn it on for this device in Settings → Devices.')));
+      closed = true;
+      return;
+    }
+    shot(true);
+  }
+  const onVisible = () => { if (!document.hidden && live && !closed && !busy) shot(true); };
+  document.addEventListener('visibilitychange', onVisible);
+  return { el, load, destroy: () => {
+    closed = true; clearTimeout(timer); clearTimeout(clickTimer); clearTimeout(typeTimer);
+    document.removeEventListener('visibilitychange', onVisible);
+    if (url) URL.revokeObjectURL(url);
+  } };
+}
+
 function devicesCard() {
   const el = h('div', { class: 'card col' });
   const created = h('div');
@@ -3310,8 +3489,10 @@ function devicesCard() {
         h('div', { class: 'tiny muted', style: 'overflow-wrap:anywhere' },
           [d.platform, d.info && d.info.hostname, d.root ? tr('projects in {root}', { root: d.root }) : null, d.claude_version ? `Claude Code ${d.claude_version}` : null].filter(Boolean).join(' · ') || tr('not connected yet'),
           d.last_seen ? [' · ', rel(d.last_seen, tr('seen '))] : ''),
+        screenToggle(d),
         tokenBox),
       h('div', { class: 'row', style: 'gap:2px' },
+        d.screen ? h('a', { class: 'btn small', href: `#/screen/${d.id}`, title: tr('See the screen of the device and control it') }, tr('🖥 Screen')) : null,
         iconBtn('✎', tr('Rename'), async () => { const name = prompt(tr('Device name'), d.name); return name && name.trim() ? patch(`/api/devices/${d.id}`, { name: name.trim() }) : null; }, load),
         h('button', { class: 'small ghost', title: tr('A new token and the connection command; the old token stops working'), onclick: async () => {
           if (!confirm(tr('Make a new token for “{name}”? The agent with the old one is disconnected.', { name: d.name }))) return;

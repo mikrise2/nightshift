@@ -37,7 +37,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
-from . import __version__, claude_cli, files, gallery, gitops
+from . import __version__, claude_cli, files, gallery, gitops, screen
 from .i18n import set_language, tr
 from .sessions import claude_home, project_folder_name, valid_session_id
 
@@ -344,6 +344,7 @@ class Run:
         self.result_at: float | None = None
         self.session_id = job["spec"].get("resume") or job["spec"].get("session_id")
         self.pushed = False
+        self.screen_config: Path | None = None
         self.thread = threading.Thread(target=self.main, name=f"run-{self.run_id}", daemon=True)
 
     # events -------------------------------------------------------------
@@ -445,6 +446,8 @@ class Run:
             log.exception("run %s failed", self.run_id)
             finish["prepare_error"] = finish.get("prepare_error") or str(exc)[:2000]
         finally:
+            if self.screen_config is not None:
+                self.screen_config.unlink(missing_ok=True)
             self.done.set()
             self.report(finish)
             self.agent.forget(self)
@@ -482,6 +485,8 @@ class Run:
             spec_data["append_prompt"] = fill(spec_data.get("append_prompt") or "")
             spec_data["add_dirs"] = [fill(d) for d in spec_data.get("add_dirs") or [] if "{{NIGHTSHIFT_" not in fill(d)]
             spec = claude_cli.RunSpec(**{k: v for k, v in spec_data.items() if k in claude_cli.RunSpec.__dataclass_fields__})
+            if job.get("screen"):
+                self.add_screen(spec, root)
             if spec.resume:
                 ensure_session(self.api, spec.resume, folder, self.say)
         except Exception as exc:  # noqa: BLE001
@@ -570,6 +575,19 @@ class Run:
         finish["changes"], finish["git_after"] = changes, git_after
         self.upload_session(folder)
 
+    def add_screen(self, spec: claude_cli.RunSpec, root: Path) -> None:
+        """The device lets Claude see and control its screen: the agent's own MCP server for it."""
+        state = screen.probe()
+        if not state.get("ok"):
+            self.say(f"the screen tools may not work here: {state.get('error')}")
+        config = root / ".nightshift" / "tmp" / f"screen-mcp-{self.run_id}.json"
+        config.parent.mkdir(parents=True, exist_ok=True)
+        config.write_text(json.dumps(screen.mcp_config(sys.executable, code_path())), encoding="utf-8")
+        self.screen_config = config
+        spec.mcp_configs = [*spec.mcp_configs, str(config)]
+        spec.allowed_tools = [*spec.allowed_tools, f"mcp__{screen.MCP_NAME}"]
+        self.say("Claude can see and control the screen of this computer in this run")
+
     def push(self, folder: Path) -> str | None:
         if not gitops.git(folder, "remote").stdout.strip():
             return None  # nowhere to push: a local-only project
@@ -614,8 +632,26 @@ class Run:
 
 # --------------------------------------------------------------------------- the server's questions about files
 
+_SCREEN_SIZE: list = [None, 0.0]   # the screen's size and when it was learnt (a click shouldn't ask every time)
+
+
+def answer_screen(ask: dict) -> Any:
+    """The web interface looks at this computer's screen (a picture) or clicks and types on it."""
+    if ask.get("op") == "screen":
+        shot = screen.capture(int(ask.get("max_side") or screen.MAX_SIDE))
+        _SCREEN_SIZE[:] = [(shot.screen_width, shot.screen_height), time.time()]
+        return shot.data, shot.mime
+    action = ask.get("action") if isinstance(ask.get("action"), dict) else {}
+    if _SCREEN_SIZE[0] is None or time.time() - _SCREEN_SIZE[1] > 30:
+        _SCREEN_SIZE[:] = [screen.backend().screen_size(), time.time()]
+    screen.perform(action, screen.by_fraction(_SCREEN_SIZE[0]))
+    return {"ok": True}
+
+
 def answer_ask(root: Path, ask: dict) -> Any:
     """The server asks about this device's copy of a project (the Artifacts tab): a dict, or (bytes, mime)."""
+    if ask.get("op") in ("screen", "input"):
+        return answer_screen(ask)
     base = root.resolve()
     folder = (base / str(ask.get("folder") or "")).resolve()
     if folder == base or base not in folder.parents:
@@ -664,6 +700,7 @@ class Agent:
             "platform": f"{platform.system()} {platform.release()} {platform.machine()}".strip(),
             "root": str(self.root), "agent_version": __version__, "claude_version": version or "",
             "hostname": socket.gethostname()[:100], "python": platform.python_version(), "git": bool(git),
+            "screen": screen.probe(),
         }
 
     def forget(self, run: Run) -> None:
@@ -729,7 +766,7 @@ class Agent:
         with self.ask_slots:
             try:
                 result = answer_ask(self.root, ask)
-            except (OSError, ValueError) as exc:  # files.PathError is a ValueError
+            except (OSError, ValueError, screen.ScreenError) as exc:  # files.PathError is a ValueError
                 result = {"error": str(exc) or exc.__class__.__name__}
             except Exception as exc:  # noqa: BLE001 - a bad question must not stop the agent
                 log.exception("answering %s", ask.get("op"))
@@ -759,6 +796,36 @@ class Agent:
 
 
 # --------------------------------------------------------------------------- the command line
+
+def code_path() -> str:
+    """Where the agent's code is: the .pyz itself, or the folder that holds the app package."""
+    return str(Path(__file__).resolve().parent.parent)
+
+
+def screen_test(out: Path) -> int:
+    """Takes a screenshot and moves the mouse a little: on macOS the first run asks for the permissions."""
+    state = screen.probe()
+    print(json.dumps(state, indent=2, ensure_ascii=False))
+    print(f"Python: {os.path.realpath(sys.executable)}")
+    code = 0
+    try:
+        shot = screen.capture()
+        if not out.suffix:
+            out = out.with_suffix(".jpg" if shot.mime == "image/jpeg" else ".png")
+        out.write_bytes(shot.data)
+        print(f"Screenshot: {out} ({shot.width}x{shot.height} px, screen {shot.screen_width}x{shot.screen_height})")
+    except screen.ScreenError as exc:
+        print(f"Screenshot failed: {exc}")
+        code = 1
+    try:
+        width, height = screen.backend().screen_size()
+        screen.backend().move(width // 2, height // 2)
+        print(f"Mouse moved to the middle of the screen ({width // 2}, {height // 2})")
+    except (screen.ScreenError, ValueError) as exc:
+        print(f"Mouse control failed: {exc}")
+        code = 1
+    return code
+
 
 def install_service(pyz: Path) -> str:
     """Starts the agent with the computer: a launchd agent on macOS, a systemd user service on Linux."""
@@ -821,6 +888,8 @@ def main(argv: list[str] | None = None) -> None:
     run.add_argument("--once", action="store_true", help=argparse.SUPPRESS)
     sub.add_parser("install-service", help="start the agent with the computer (macOS, Linux)")
     sub.add_parser("status", help="show the saved settings")
+    test = sub.add_parser("screen-test", help="check the screenshot and the mouse control (asks for permissions on macOS)")
+    test.add_argument("--out", default="", help="where to save the screenshot (default: ~/.nightshift/screen-test.*)")
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 
@@ -842,6 +911,10 @@ def main(argv: list[str] | None = None) -> None:
     elif args.command == "install-service":
         print("Service:", install_service(pyz if pyz.is_file() else here))
         return
+    elif args.command == "screen-test":
+        target = Path(args.out).expanduser() if args.out else agent_home() / "screen-test"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        raise SystemExit(screen_test(target))
     elif args.command == "status":
         data = load_config()
         print(json.dumps({**data, "token": (data.get("token") or "")[:8] + "…"}, indent=2))

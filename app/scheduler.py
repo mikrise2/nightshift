@@ -35,6 +35,14 @@ log = logging.getLogger("nightshift.scheduler")
 RESTART_REASON = "Paused: Nightshift was restarting (a deploy); the task goes on by itself in the same session"
 MEMORY_REASON = "Paused: the server ran short of memory"
 STOPPED_BY_HAND = "Stopped by hand"
+# Added to the system prompt of a run on a device whose screen Claude may use.
+SCREEN_NOTE = ("This task runs on the owner's computer, and you can see and control its screen with the tools "
+               "mcp__nightshift-screen__* (screenshot, click, move_mouse, drag, scroll, type_text, key, wait). Use "
+               "them when the task needs the graphical interface: to run and check an app or a game you build, to "
+               "look at how something is drawn, to use a program that has no command line. Take a screenshot "
+               "first and after each action; coordinates are the pixels of the latest screenshot. The owner may be "
+               "using the computer at the same time: don't close their windows or programs, don't type into "
+               "windows you didn't open, and leave the screen as you found it when done.")
 
 
 def _variants(text: str) -> tuple[str, str]:
@@ -973,6 +981,11 @@ class Scheduler:
         log_path = self.cfg.logs_dir / f"run-{run_id}.ndjson"
         self.db.update("runs", run_id, log_path=str(log_path))
         readonly = plan["readonly"]
+        # Claude may see and control the device's screen (the owner allowed it); never in a read-only run.
+        screen = bool(device.get("screen")) and not readonly
+        if screen:
+            note = tr(SCREEN_NOTE)
+            plan["spec"].append_prompt = "\n\n".join(x for x in (plan["spec"].append_prompt, note) if x)
         job = {
             "run_id": run_id, "task_id": task_id, "kind": kind, "title": row["title"],
             "project": {"id": project_id, "name": row["project_name"], "folder": folder, "git_url": git_url,
@@ -984,7 +997,7 @@ class Scheduler:
             "commit_body": f"Nightshift task #{task_id} · run #{run_id}\n\nCo-Authored-By: Claude <noreply@anthropic.com>",
             "own_changes": sorted(self._own_changes(task_id)) if kind == "resume" else [],
             "context": bool(plan["context"]), "uploads": bool(plan["uploads"]),
-            "language": s["ui_language"],
+            "language": s["ui_language"], "screen": screen,
         }
         proc = RemoteProc(self.devices, device["id"], run_id)
         handle = RunHandle(

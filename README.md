@@ -22,7 +22,9 @@ Your laptop doesn't need to stay open for that.
   on all devices, and new ones can be started from your phone.
 - **Devices.** Your laptop or desktop can run tasks too: connect it with a token and one command, choose
   on which device a task runs, and follow it on the site as usual. The project's `.env`, the Claude
-  sessions and the material from claude.ai stay on the server, so another computer needs no setup.
+  sessions and the material from claude.ai stay on the server, so another computer needs no setup. You can
+  also see a device's screen and control it from the site, and let Claude take screenshots and use the mouse
+  and the keyboard there.
 - **Weekly limit protection.** By default the queue doesn't push weekly usage above **90%**.
   If the threshold is reached during a task, the task pauses and after the reset it goes on
   in the same session, from the same place.
@@ -374,6 +376,32 @@ task goes back to the queue and continues in the same session when the device is
 
 The token gives access only to the agent's side (work for this device, its runs and their sessions), not to the
 web interface. Claude on the device works with the rights of the user who started the agent, as on the server.
+
+**The device's screen.** In Settings → Devices each device has the switch "Screen" (off by default). When it is on:
+- the "🖥 Screen" button shows the device's screen, refreshed about once a second while the page is open. Click,
+  double-click, right-click, drag and scroll right on the picture; click it once and the keys you press go to
+  the device (shortcuts like Ctrl+C too). Below are buttons for Esc, Tab, Enter, the arrows, a field for text and
+  one for a shortcut such as `cmd+tab` (handy on a phone);
+- Claude in a task on that device gets the tools `screenshot`, `click`, `move_mouse`, `drag`, `scroll`,
+  `type_text`, `key` and `wait` (an MCP server inside the agent), and its system prompt says when to use them:
+  to run and check the app or the game it builds, to look at how something is drawn. Read-only runs (questions,
+  checks) never get them.
+
+What the computer needs:
+- **macOS**: nothing to install, but the permissions "Screen Recording" and "Accessibility" (System Settings →
+  Privacy & Security) for the Python that runs the agent. Run `python3 ~/.nightshift/nightshift-agent.pyz screen-test`
+  once in Terminal: it takes a screenshot, moves the mouse to the middle of the screen and prints the path of
+  that Python; macOS asks for the permissions on the first try. For the agent started with `--service`, add
+  that Python in both lists with the "+" button (Cmd+Shift+G to type the path), then restart the agent:
+  `launchctl kickstart -k gui/$(id -u)/com.nightshift.agent`. Text is typed through the clipboard (any
+  language and keyboard layout); what the clipboard had is put back.
+- **Linux**: an X11 session with `xdotool` and ImageMagick (`sudo apt install xdotool imagemagick`); `scrot`,
+  `ffmpeg`, `gnome-screenshot`, `spectacle` or `grim` take the picture as well. Under Wayland xdotool reaches
+  only X11 windows: choose an Xorg session at login.
+- **Windows**: nothing (PowerShell does it).
+
+Only the main screen is shown. Nothing is recorded or stored on the server: each picture goes straight to the
+open page or to Claude.
 
 **Attachments.** Messages in sessions and task follow-ups can carry files up to 25 MB, up to 10 of them:
 photos, PDF, Word, Excel, PowerPoint and text. The 📎 button, pasting from the clipboard and drag and drop

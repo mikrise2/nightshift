@@ -430,3 +430,8 @@ form.dropping { outline: 2px dashed color-mix(in srgb, var(--accent, #888) 70%, 
 .lb-cap { min-width: 0; overflow-wrap: anywhere; }
 .lb-cap a { color: #9ecbff; }
 @media (max-width: 700px) { .lightbox { padding: 10px 10px 90px; } .lb-nav { top: auto; bottom: 64px; transform: none; } }
+
+/* The screen of a device (#/screen/<id>): the picture takes clicks and keys. */
+.screen-stage { outline: none; border: 1px solid var(--line); border-radius: 10px; background: var(--panel-2); min-height: 120px; display: flex; justify-content: center; overflow: hidden; }
+.screen-stage:focus { border-color: var(--accent); box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 30%, transparent); }
+.screen-img { display: block; max-width: 100%; height: auto; cursor: crosshair; user-select: none; -webkit-user-select: none; touch-action: none; }

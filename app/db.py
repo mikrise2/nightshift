@@ -212,6 +212,7 @@ MIGRATIONS = (
     ("tasks", "check_note", "TEXT"),                           # JSON: what “check what is done” found about this task
     ("tasks", "device_id", "INTEGER REFERENCES devices(id) ON DELETE SET NULL"),  # NULL: runs on the server
     ("runs", "device_id", "INTEGER REFERENCES devices(id) ON DELETE SET NULL"),
+    ("devices", "screen", "INTEGER NOT NULL DEFAULT 0"),      # its screen may be seen and controlled (web, Claude)
 )
 
 

@@ -189,6 +189,25 @@ class DeviceIn(BaseModel):
     name: str = Field(min_length=1, max_length=60)
 
 
+class DevicePatchIn(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=60)
+    screen: bool | None = None                   # its screen may be seen and controlled
+
+
+class ScreenActionIn(BaseModel):
+    """A click, a key or typed text on a device's screen; x and y are fractions of the screen (0…1)."""
+    action: str = Field(max_length=20)
+    x: float | None = Field(default=None, ge=0, le=1)
+    y: float | None = Field(default=None, ge=0, le=1)
+    x2: float | None = Field(default=None, ge=0, le=1)
+    y2: float | None = Field(default=None, ge=0, le=1)
+    button: str | None = Field(default=None, max_length=10)
+    dx: int = Field(default=0, ge=-50, le=50)
+    dy: int = Field(default=0, ge=-50, le=50)
+    text: str | None = Field(default=None, max_length=5000)
+    keys: list[str] | str | None = None
+
+
 class EnvIn(BaseModel):
     text: str = Field(default="", max_length=200_000)
 
@@ -1942,13 +1961,50 @@ def create_app(cfg: Config | None = None) -> FastAPI:
         return {"id": device_id, "token": token}
 
     @app.patch("/api/devices/{device_id}")
-    async def rename_device(device_id: int, body: DeviceIn):
-        device_or_404(device_id)
-        try:
-            devices.rename(device_id, body.name)
-        except ValueError as exc:
-            raise HTTPException(400, str(exc)) from exc
+    async def change_device(device_id: int, body: DevicePatchIn):
+        device = device_or_404(device_id)
+        if body.name is not None:
+            try:
+                devices.rename(device_id, body.name)
+            except ValueError as exc:
+                raise HTTPException(400, str(exc)) from exc
+        if body.screen is not None and body.screen != bool(device.get("screen")):
+            devices.set_screen(device_id, body.screen)
+            activity.add(tr("Device “{name}”: its screen may be seen and controlled (here and by Claude in its tasks)",
+                            name=device["name"]) if body.screen
+                         else tr("Device “{name}”: screen control is off", name=device["name"]), "warn" if body.screen else "info")
         broker.publish("devices", {})
+        return {"ok": True}
+
+    def screen_device(device_id: int) -> dict:
+        device = device_or_404(device_id)
+        if not device.get("screen"):
+            raise HTTPException(403, tr("Screen control is off for this device: turn it on in Settings → Devices"))
+        return device
+
+    @app.get("/api/devices/{device_id}/screen")
+    async def device_screen(device_id: int, max_side: int = 1600):
+        """A screenshot of the device's main screen (the agent takes it when asked)."""
+        screen_device(device_id)
+        try:
+            answer = await devices.ask(device_id, "screen", max_side=max(320, min(2560, max_side)))
+        except AskError as exc:
+            raise HTTPException(exc.status, str(exc)) from exc
+        if not isinstance(answer, tuple):
+            raise HTTPException(502, tr("Bad answer"))
+        data, mime = answer
+        return Response(data, media_type=mime if mime.startswith("image/") else "application/octet-stream",
+                        headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/devices/{device_id}/input")
+    async def device_input(device_id: int, body: ScreenActionIn):
+        """A click, a scroll, a key or text on the device's screen."""
+        screen_device(device_id)
+        action = {k: v for k, v in body.model_dump().items() if v is not None}
+        try:
+            await devices.ask(device_id, "input", action=action)
+        except AskError as exc:
+            raise HTTPException(exc.status, str(exc)) from exc
         return {"ok": True}
 
     @app.post("/api/devices/{device_id}/token")
