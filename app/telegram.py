@@ -48,7 +48,8 @@ VOICE_REFUSAL = ("I don't transcribe voice messages yet: a good speech recogniti
                  "memory. Dictate the text with the microphone of your phone keyboard: it arrives as a normal message.")
 
 COMMANDS = [
-    ("new", "New session with Claude"), ("task", "New task for the queue"), ("tasks", "Tasks: running, waiting, failed"),
+    ("new", "New session with Claude"), ("task", "New task for the queue"),
+    ("ask", "A question about a project: Claude only reads and answers"), ("tasks", "Tasks: running, waiting, failed"),
     ("sessions", "Recent sessions"), ("status", "Queue and limits"), ("pause", "Pause the queue"),
     ("resume", "Resume the queue"), ("cancel", "Cancel the input you started"), ("help", "What the bot can do"),
 ]
@@ -66,7 +67,7 @@ STATUS = {
 
 def help_text() -> str:
     return tr(HELP) + "\n".join(f"/{name} — {tr(text)}" for name, text in COMMANDS)
-WHAT = {"s": "session", "t": "task"}
+WHAT = {"s": "session", "t": "task", "q": "question"}
 
 
 class TelegramError(Exception):
@@ -678,12 +679,13 @@ class TelegramBot:
 
     @staticmethod
     def _draft_row(number: int) -> list[tuple[str, str]]:
-        return [("🆕 " + tr("New session"), f"d:{number}:s"), ("📋 " + tr("Task for the queue"), f"d:{number}:t")]
+        return [("🆕 " + tr("New session"), f"d:{number}:s"), ("📋 " + tr("Task for the queue"), f"d:{number}:t"),
+                ("❓ " + tr("Question"), f"d:{number}:q")]
 
     async def _on_command(self, name: str, rest: str, files: list[str] | None = None) -> None:
         self._expect(None)
-        if name in ("new", "task"):
-            what = "s" if name == "new" else "t"
+        if name in ("new", "task", "ask"):
+            what = {"new": "s", "task": "t", "ask": "q"}[name]
             await self._pick_project(what, self._add_draft(rest, files or []) if rest else None)
         elif name == "tasks":
             await self._show_tasks()
@@ -719,8 +721,8 @@ class TelegramBot:
             what, _, project_id = value.partition(":")
             await self._create(what, int(project_id), text, files)
             return
-        if kind == "s":
-            result = await self._act(self.actions.session_message(value, text, files))
+        if kind in ("s", "k"):                          # k: a question about the session
+            result = await self._act(self.actions.session_message(value, text, files, kind == "k"))
             task_id = result["task_id"]
         else:
             task_id = int(value)
@@ -757,9 +759,11 @@ class TelegramBot:
         project = self.db.one("SELECT name FROM projects WHERE id = ? AND archived = 0", (project_id,))
         if project is None:
             raise Refused(tr("Project not found."))
-        if WHAT[what] == "session":
-            task_id = (await self._act(self.actions.create_session(project_id, text, files)))["task_id"]
-            note = "🆕 " + tr("{project}: the session is created. I'll send the answer here.", project=project['name'])
+        if WHAT[what] in ("session", "question"):
+            ask = WHAT[what] == "question"
+            task_id = (await self._act(self.actions.create_session(project_id, text, files, ask)))["task_id"]
+            note = ("❓ " + tr("{project}: Claude looks into the project and answers here.", project=project['name']) if ask
+                    else "🆕 " + tr("{project}: the session is created. I'll send the answer here.", project=project['name']))
         else:
             task_id = (await self._act(self.actions.create_task(project_id, text, files)))["id"]
             note = "📋 " + tr("{project}: task #{id} is in the queue. I'll send the result here.", project=project['name'], id=task_id)
@@ -776,7 +780,8 @@ class TelegramBot:
             await self._project_picked(what, draft, projects[0]["id"])
             return
         buttons = [(p["name"], f"p:{what}:{draft or 0}:{p['id']}") for p in projects]
-        await self.say(tr("Which project should the session start in?") if what == "s" else tr("Which project should the task go to?"),
+        await self.say({"s": tr("Which project should the session start in?"), "q": tr("Which project is the question about?")}.get(
+                           what, tr("Which project should the task go to?")),
                        [buttons[i:i + 2] for i in range(0, len(buttons), 2)])
 
     async def _project_picked(self, what: str, draft: int | None, project_id: int) -> None:
@@ -787,7 +792,9 @@ class TelegramBot:
         ref = f"n:{what}:{project_id}"
         self._expect(ref)
         await self.say(f"📁 {project['name'] if project else ''}\n"
-                       + (tr("Write the first message for Claude.") if what == "s" else tr("Write what to do."))
+                       + {"s": tr("Write the first message for Claude."),
+                          "q": tr("Write your question: Claude reads the project, its tasks and sessions and changes nothing.")}.get(
+                           what, tr("Write what to do."))
                        + " " + tr("Changed your mind? /cancel"), ref=ref)
 
     # ------------------------------------------------------------------ lists and cards
@@ -927,7 +934,8 @@ class TelegramBot:
         answer = await self.actions.last_answer(session_id) if self.settings.get("telegram_answers") else ""
         if answer:
             lines.append("\n" + tr("Last answer:") + "\n" + clip(answer, 2500))
-        await self.say("\n".join(lines), [[("💬 " + tr("Write"), f"w:{session_id}")]], ref=f"s:{session_id}")
+        await self.say("\n".join(lines), [[("💬 " + tr("Write"), f"w:{session_id}"), ("❓ " + tr("Ask about it"), f"k:{session_id}")]],
+                       ref=f"s:{session_id}")
 
     # ------------------------------------------------------------------ buttons
     async def _on_button(self, callback: dict, message: dict) -> None:
@@ -949,6 +957,9 @@ class TelegramBot:
             await self._show_session(rest)
         elif kind == "w":
             await self._ask_text(f"s:{rest}", tr("Write a message for this session."))
+        elif kind == "k":
+            await self._ask_text(f"k:{rest}", tr("Write your question about this session: Claude answers in a branch-off "
+                                                  "and changes nothing."))
         elif kind == "q":
             await self._on_command(rest, "")
         elif kind == "a":

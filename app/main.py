@@ -19,7 +19,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTex
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import __version__, claude_cli, files, gallery, gitops, health, selfdeploy, taskcheck
+from . import __version__, asking, claude_cli, files, gallery, gitops, health, selfdeploy, taskcheck
 from .auth import COOKIE_NAME, CSRF_HEADER, SESSION_TTL, Auth
 from .claude_import import ClaudeStore, materialize_context
 from .cloud import CloudSessions, token_key
@@ -143,11 +143,13 @@ class SessionIn(BaseModel):
     where: str = Field(default="server", pattern="^(server|cloud)$")
     attachments: list[str] = Field(default_factory=list, max_length=MAX_FILES)
     device_id: int | None = None   # with where=server: None the project's default, 0 the server itself
+    ask: bool = False              # a question about the project: Claude only reads and answers (see asking.py)
 
 
 class SessionMessageIn(BaseModel):
     text: str = Field(min_length=1, max_length=400_000)
     fork: bool = False
+    ask: bool = False              # a question about this session: a read-only branch-off (see asking.py)
     attachments: list[str] = Field(default_factory=list, max_length=MAX_FILES)
 
 
@@ -1312,7 +1314,7 @@ def create_app(cfg: Config | None = None) -> FastAPI:
     @app.get("/api/queue")
     async def get_queue():
         now = time.time()
-        busy = {h.project_id for h in scheduler.handles.values()}
+        busy = scheduler.busy_projects()
         items = []
         for row in scheduler.queue_rows():
             row.pop("project_config", None)
@@ -1449,13 +1451,18 @@ def create_app(cfg: Config | None = None) -> FastAPI:
         return action(scheduler.move_task, task_id, body.direction)
 
     # ------------------------------------------------------------------ Claude Code sessions on this server
+    # A branch-off (or a question about a session) waiting for its start still holds the id of the session it
+    # comes from; that session is not its own until the run reports the new id.
+    NOT_FORKING = "NOT (t.next_kind = 'fork' AND t.next_prompt IS NOT NULL)"
+
     def session_links() -> dict[str, dict]:
         """Nightshift tasks that own a session, newest first per session. A session a run continued under another
         task's id (a fork) is linked through the run, so it still has its project and device."""
         links: dict[str, dict] = {}
         for row in db.all("SELECT t.id, t.project_id, t.session_id, t.status, t.title, t.interactive, t.origin, t.wait_reason, "
                           "t.forced, t.question, t.device_id, d.name AS device_name FROM tasks t "
-                          "LEFT JOIN devices d ON d.id = t.device_id WHERE t.session_id IS NOT NULL ORDER BY t.id DESC"):
+                          "LEFT JOIN devices d ON d.id = t.device_id WHERE t.session_id IS NOT NULL AND " + NOT_FORKING
+                          + " ORDER BY t.id DESC"):
             links.setdefault(row["session_id"], row)
         for row in db.all("SELECT r.session_id, r.project_id, r.device_id, d.name AS device_name FROM runs r "
                           "LEFT JOIN devices d ON d.id = r.device_id WHERE r.session_id IS NOT NULL ORDER BY r.id DESC"):
@@ -1488,7 +1495,7 @@ def create_app(cfg: Config | None = None) -> FastAPI:
             task_id=task["id"] if task else None, task_status=task["status"] if task else None,
             wait_reason=task["wait_reason"] if task else None, forced=bool(task and task["forced"]), running=info.id in running,
             question=json.loads(task["question"]) if task and task["question"] else None,
-            cwd_exists=bool(info.cwd) and Path(info.cwd).is_dir(),
+            cwd_exists=bool(info.cwd) and Path(info.cwd).is_dir(), ask=bool(task and asking.is_question(task["origin"])),
         )
         return data
 
@@ -1496,7 +1503,8 @@ def create_app(cfg: Config | None = None) -> FastAPI:
         """Sessions created in Nightshift that have not started yet (no transcript so far)."""
         rows = db.all("SELECT t.*, p.name AS project_name, d.name AS device_name FROM tasks t "
                       "JOIN projects p ON p.id = t.project_id LEFT JOIN devices d ON d.id = t.device_id "
-                      "WHERE t.origin = 'session' AND t.session_id IS NOT NULL ORDER BY t.id DESC LIMIT 200")
+                      "WHERE t.origin IN ('session', ?) AND t.session_id IS NOT NULL AND " + NOT_FORKING
+                      + " ORDER BY t.id DESC LIMIT 200", (asking.PROJECT,))
         result = []
         for row in rows:
             if row["session_id"] in known or (project_id and row["project_id"] != project_id):
@@ -1509,6 +1517,7 @@ def create_app(cfg: Config | None = None) -> FastAPI:
                 "task_status": row["status"], "wait_reason": row["wait_reason"], "forced": bool(row["forced"]), "running": row["status"] == "running",
                 "pending": True, "cost_usd": None, "last_error": row["last_error"] or "", "git_branch": "",
                 "cwd_exists": True, "device_id": row["device_id"], "device_name": row["device_name"],
+                "ask": asking.is_question(row["origin"]),
             })
         return result
 
@@ -1567,13 +1576,14 @@ def create_app(cfg: Config | None = None) -> FastAPI:
         return {"items": items[start:stop], "start": start, "total": total}
 
     def new_session_task(project: dict, title: str, prompt: str, model: str, effort: str,
-                         session_id: str | None, cwd: str | None, status: str, device_id: int | None = None) -> int:
+                         session_id: str | None, cwd: str | None, status: str, device_id: int | None = None,
+                         origin: str = "session") -> int:
         now = utcnow()
         position = float(db.scalar("SELECT COALESCE(MAX(position), 0) + 1 FROM tasks") or 1)
         return db.insert(
             "tasks", project_id=project["id"], title=title[:300], prompt=prompt, kind="claude", status=status,
             priority=0, position=position, model=model, effort=effort, session_id=session_id, cwd=cwd,
-            interactive=1, origin="session", created_at=now, updated_at=now,
+            interactive=1, origin=origin, created_at=now, updated_at=now,
             queued_at=now if status == "queued" else None, device_id=device_id,
         )
 
@@ -1581,6 +1591,10 @@ def create_app(cfg: Config | None = None) -> FastAPI:
     async def create_session(body: SessionIn):
         project = project_row(body.project_id)
         title = body.title.strip() or body.prompt.strip().splitlines()[0][:120]
+        if body.ask:
+            if body.where == "cloud":
+                raise HTTPException(400, tr("A question about the project is answered on the server or a device, not in the cloud"))
+            title = asking.title(body.title or body.prompt)
         if body.where == "cloud":
             if body.attachments:
                 raise HTTPException(400, tr("Files can't go to a cloud session: start a session on the server"))
@@ -1592,7 +1606,7 @@ def create_app(cfg: Config | None = None) -> FastAPI:
         session_id = str(_uuid.uuid4())
         task_id = new_session_task(project, title, body.prompt, body.model.strip(), body.effort.strip(),
                                    session_id, None, "todo" if body.attachments else "queued",
-                                   pick_device(project, body.device_id))
+                                   pick_device(project, body.device_id), asking.PROJECT if body.ask else "session")
         if body.attachments:
             try:
                 prompt = with_attachments(task_id, body.prompt, body.attachments)
@@ -1605,7 +1619,8 @@ def create_app(cfg: Config | None = None) -> FastAPI:
         return {"task_id": task_id, "session_id": session_id}
 
     def task_for_session(session_id: str) -> dict | None:
-        return db.one("SELECT * FROM tasks WHERE session_id = ? ORDER BY id DESC LIMIT 1", (session_id,))
+        return db.one("SELECT * FROM tasks t WHERE session_id = ? AND " + NOT_FORKING + " ORDER BY id DESC LIMIT 1",
+                      (session_id,))
 
     def project_for_folder(cwd: str) -> dict:
         projects = db.all("SELECT * FROM projects WHERE archived = 0")
@@ -1636,7 +1651,8 @@ def create_app(cfg: Config | None = None) -> FastAPI:
             raise HTTPException(404, tr("Session not found"))
         if task and task["status"] == "running":
             raise HTTPException(409, tr("Claude is still answering: wait for the end of the answer or stop it"))
-        if body.fork or task is None:
+        branch = body.fork or body.ask
+        if branch or task is None:
             link = session_links().get(session_id)
             device_id = task.get("device_id") if task else None
             if task:
@@ -1648,15 +1664,18 @@ def create_app(cfg: Config | None = None) -> FastAPI:
             cwd = info.cwd if info.cwd and info.cwd.rstrip("/") != project["path"].rstrip("/") else None
             if device_id or (cwd and not Path(cwd).is_dir()):
                 cwd = None  # the folder of a device session is on the device
-            title = info.title if not body.fork else f"↳ {info.title}"
-            task_id = new_session_task(project, title, info.first_prompt, "", "", session_id, cwd, "done", device_id)
+            if body.ask:
+                title, first, origin = asking.title(body.text), body.text, asking.SESSION
+            else:
+                title, first, origin = (f"↳ {info.title}" if body.fork else info.title), info.first_prompt, "session"
+            task_id = new_session_task(project, title, first, "", "", session_id, cwd, "done", device_id, origin)
         else:
             task_id = task["id"]
             db.update("tasks", task_id, interactive=1)
         action(scheduler.check_followup, task_id)      # a refusal must leave the files for another try
         text = with_attachments(task_id, body.text, body.attachments)
         try:
-            scheduler.followup(task_id, text, "fork" if body.fork else "followup")
+            scheduler.followup(task_id, text, "fork" if branch else "followup")
         except Scheduler.ActionError as exc:
             raise HTTPException(409, str(exc)) from exc
         return {"task_id": task_id}
@@ -1712,11 +1731,11 @@ def create_app(cfg: Config | None = None) -> FastAPI:
     telegram.actions = SimpleNamespace(
         scheduler_toggle=scheduler_toggle, list_sessions=telegram_sessions, get_session=telegram_session,
         last_answer=telegram_last_answer, task_action=telegram_task_action,
-        session_message=lambda session_id, text, files: session_message(
-            session_id, SessionMessageIn(text=text, attachments=files)),
+        session_message=lambda session_id, text, files, ask=False: session_message(
+            session_id, SessionMessageIn(text=text, attachments=files, ask=ask)),
         followup=lambda task_id, text, files: followup_task(task_id, FollowupIn(prompt=text, attachments=files)),
-        create_session=lambda project_id, text, files: create_session(
-            SessionIn(project_id=project_id, prompt=text, attachments=files)),
+        create_session=lambda project_id, text, files, ask=False: create_session(
+            SessionIn(project_id=project_id, prompt=text, attachments=files, ask=ask)),
         create_task=telegram_create_task, extend_task=telegram_extend_task,
     )
 

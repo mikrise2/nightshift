@@ -921,7 +921,22 @@ window.NIGHTSHIFT_RU = {
   "Add the public key to the repository: Settings → Deploy keys → Add deploy key (tick \"Allow write access\" so that tasks can push), then press \"Add project\": it clones through {clone_url}.": "Добавьте публичный ключ в репозиторий: Settings → Deploy keys → Add deploy key (отметьте «Allow write access», чтобы задачи могли делать push), затем нажмите «Добавить проект»: клонирование пойдёт через {clone_url}.",
   "Open Deploy keys of {repo} ↗": "Открыть Deploy keys репозитория {repo} ↗",
   "Create access key": "Создать ключ доступа",
-  "Private GitHub repository? The server needs a key of its own for it.": "Приватный репозиторий на GitHub? Серверу нужен отдельный ключ для него."
+  "Private GitHub repository? The server needs a key of its own for it.": "Приватный репозиторий на GitHub? Серверу нужен отдельный ключ для него.",
+  "Ask Claude about the project: it reads the code, the git history, the tasks and the sessions, changes nothing and answers": "Спросить Claude о проекте: он прочитает код, историю git, задачи и сессии, ничего не изменит и ответит",
+  "❓ Ask about the project": "❓ Спросить о проекте",
+  "A question about the project": "Вопрос о проекте",
+  "What do you want to know? For example: “What was done this week and what is left?”  Ctrl+Enter sends": "Что хотите узнать? Например: «Что сделано за неделю и что осталось?»  Ctrl+Enter — отправить",
+  "Ask": "Спросить",
+  "Claude reads the project: the code, the git history, its tasks in Nightshift, its Claude Code sessions and the material from claude.ai. It changes nothing, doesn't wait for a running task, and its answer opens as a session where you can ask more.": "Claude читает проект: код, историю git, его задачи в Nightshift, его сессии Claude Code и материалы из claude.ai. Он ничего не меняет, не ждёт идущую задачу, а ответ откроется как сессия, где можно спросить ещё.",
+  "Claude only reads and answers: no edits, commits or deploys": "Claude только читает и отвечает: без правок, коммитов и деплоя",
+  "❓ A question: Claude only reads the project and answers": "❓ Вопрос: Claude только читает проект и отвечает",
+  "❓ Ask": "❓ Спросить",
+  "A question: Claude only reads and answers, here and in the next messages": "Вопрос: Claude только читает и отвечает — и здесь, и в следующих сообщениях",
+  "❓ read only": "❓ только чтение",
+  "A question about this session: Claude answers in a branch-off and changes nothing": "Вопрос об этой сессии: Claude ответит в ответвлении и ничего не изменит",
+  "The question goes to Claude: the answer opens as soon as it starts": "Вопрос отправлен Claude: ответ откроется, как только начнётся",
+  "Claude answers with this conversation in its context, in a new session, and changes nothing; this session stays as it is": "Claude ответит в новой сессии, помня весь этот разговор, и ничего не изменит; эта сессия останется как есть",
+  "❓ Ask about this session": "❓ Спросить об этой сессии"
  },
  "plurals": {
   "branch": [

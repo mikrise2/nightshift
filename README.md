@@ -14,6 +14,8 @@ Your laptop doesn't need to stay open for that.
 - **Sessions.** All Claude Code sessions on the server (from `~/.claude/projects`): started in Nightshift,
   over SSH or through Remote Control. You see the conversation, can continue or branch off any session,
   and can start a new one right from the web interface.
+- **Questions.** Ask Claude about one session or about a whole project: it only reads (code, git history,
+  the project's tasks and sessions) and answers, changing nothing, even while a task works in the project.
 - **Claude cloud.** New cloud sessions (claude.ai/code) start through the API trigger of a routine
   (scheduled task). You can write to cloud sessions that are already running with `claude -p --cloud`.
 - **Remote Control.** A project shows up as a computer in the Claude app: its sessions are visible
@@ -294,6 +296,14 @@ Logs and the command line stay in English.
   "⚡ Run now". How many such sessions may run next to the queue is set by "Sessions next to the queue".
   Write the next message at the bottom of the page and Claude continues the same session. The "Branch off"
   box starts a new session with the same context.
+- **Questions.** "❓ Ask about this session" under a session: Claude answers in a branch-off, with the whole
+  conversation in its context; the session itself stays as it was. "❓ Ask about the project" (the project page,
+  or "❓ Ask" in its sessions): a new session in the project folder, where Claude sees the code, the git history,
+  the list of the project's Nightshift tasks, its Claude Code sessions (their transcripts are readable) and the
+  material from claude.ai. A question is read-only, like "Check what is already done": Claude may read files and
+  run `git log/show/diff`, but not edit, run commands, install or go online; there is no auto-commit and no
+  proposed tasks, and it doesn't wait for the task running in the project. Its answer is a session: the next
+  messages there stay read-only. In Telegram: `/ask` (a question about a project) and "❓ Ask about it" on a session.
 - **Sessions started outside Nightshift** (over SSH, through Remote Control) appear in the list by themselves.
   If their folder is not a project yet, it becomes one with the first message.
 - **Cloud.** In the project settings, "Claude cloud" block: create a routine on claude.ai/code/routines with

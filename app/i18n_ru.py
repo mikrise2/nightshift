@@ -1120,6 +1120,22 @@ RU: dict[str, str] = {
     "The project is not on this device yet (no folder {folder})": "Проекта на этом устройстве ещё нет (нет папки {folder})",
     "Bad answer": "Неверный ответ",
     "The project has no device": "У проекта нет устройства",
+    "The owner asks a question about this conversation. Only answer it: don't go on with the work and don't change anything (files, git, services): you can only read. If the conversation alone doesn't answer it, look at the files and the git history. If you can't find out, say so; don't guess.": "Владелец задаёт вопрос об этом разговоре. Только ответь на него: не продолжай работу и ничего не меняй (файлы, git, службы) — можно только читать. Если в самом разговоре ответа нет, посмотри файлы и историю git. Если выяснить не получается, так и скажи, не гадай.",
+    "The owner asks a question about the project “{name}” (folder {path}). Only answer it: you can read the code and the files, look at the git history (git log, git show, git diff), but not change anything, run, install or restart. Answer from what you find and say where you found it (file, commit, task, session). If you can't find out, say so; don't guess.": "Владелец задаёт вопрос о проекте «{name}» (папка {path}). Только ответь на него: можно читать код и файлы, смотреть историю git (git log, git show, git diff), но нельзя ничего менять, запускать, устанавливать или перезапускать. Отвечай по найденному и говори, где это нашёл (файл, коммит, задача, сессия). Если выяснить не получается, так и скажи, не гадай.",
+    "The project's Claude Code sessions, the newest first (id [last activity, messages] title):": "Сессии Claude Code этого проекта, сначала новые (id [последняя активность, сообщений] название):",
+    "The project's tasks in Nightshift, the newest first (#id [status, date] title):": "Задачи проекта в Nightshift, сначала новые (#id [статус, дата] название):",
+    "(none)": "(нет)",
+    "their transcripts are the JSONL files <id>.jsonl in {folders}; they are big, so search them with Grep instead of reading them whole.": "их расшифровки — JSONL-файлы <id>.jsonl в {folders}; они большие, поэтому ищи в них через Grep, а не читай целиком.",
+    "session": "сессия",
+    "last message: {text}": "последнее сообщение: {text}",
+    "A question about the project is answered on the server or a device, not in the cloud": "На вопрос о проекте Claude отвечает на сервере или устройстве, не в облаке",
+    "Question": "Вопрос",
+    "{project}: Claude looks into the project and answers here.": "{project}: Claude изучает проект и ответит сюда.",
+    "A question about a project: Claude only reads and answers": "Вопрос о проекте: Claude только читает и отвечает",
+    "Which project is the question about?": "О каком проекте вопрос?",
+    "Ask about it": "Спросить о ней",
+    "Write your question about this session: Claude answers in a branch-off and changes nothing.": "Напишите вопрос об этой сессии: Claude ответит в ответвлении и ничего не изменит.",
+    "Write your question: Claude reads the project, its tasks and sessions and changes nothing.": "Напишите вопрос: Claude прочитает проект, его задачи и сессии и ничего не изменит.",
 }
 
 # Words with Russian plural forms for i18n.plural(): the English singular -> (one, few, many).

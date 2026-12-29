@@ -16,7 +16,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from . import cgroups, claude_cli, devices as devices_mod, gitops, memguard, proposals, questions, taskcheck
+from . import asking, cgroups, claude_cli, devices as devices_mod, gitops, memguard, proposals, questions, taskcheck
 from .config import Config
 from .db import Database, Settings, iso_from_ts, ts_from_iso, utcnow
 from .events import Activity, Broker
@@ -127,6 +127,7 @@ class RunHandle:
     forced: bool = False                  # started (or told to go on) over the thresholds from the settings
     device_id: int | None = None          # runs on a device through the agent (proc is a RemoteProc)
     device_name: str = ""
+    shares_project: bool = False          # a read-only question: doesn't keep the project's other tasks waiting
 
 
 class Scheduler:
@@ -615,7 +616,7 @@ class Scheduler:
     def blocked_reason(self, row: dict, now: float, busy: set[int]) -> str | None:
         if row["status"] != "queued":
             return None
-        if row["project_id"] in busy:
+        if row["project_id"] in busy and not asking.is_question(row.get("origin")):
             return tr("a task is already running in this project")
         if row["project_id"] in self.deploying:
             return tr("the project is being deployed")
@@ -639,9 +640,13 @@ class Scheduler:
             return tr("a merge (git merge) is not finished in the project folder: the interrupted task finishes it first")
         return None
 
+    def busy_projects(self) -> set[int]:
+        """Projects whose files a running task may change: no other task starts there (a question still may)."""
+        return {h.project_id for h in self.handles.values() if not h.shares_project}
+
     def _next_ready(self, now: float, allow_queue: bool = True, allow_sessions: bool = True,
                     forced_only: bool = False, queue_open: bool = True) -> dict | None:
-        busy = {h.project_id for h in self.handles.values()}
+        busy = self.busy_projects()
         for row in self.queue_rows():
             if row["status"] != "queued" or (forced_only and not row["forced"]):
                 continue
@@ -784,8 +789,16 @@ class Scheduler:
                                   "look there when the task concerns them.", folder=folder)
         autoconfig = row.get("origin") == "autoconfig"
         checking = row.get("origin") == taskcheck.ORIGIN
-        readonly = autoconfig or checking
-        if readonly:  # only looks around and answers: never the owner's prompt, tools or permissions
+        question = asking.is_question(row.get("origin"))
+        readonly = autoconfig or checking or question
+        if question:  # a question about the project or a session: only reads and answers
+            if row.get("origin") == asking.PROJECT:
+                note, dirs = await asyncio.to_thread(self._project_question, row, remote)
+                extra_dirs.extend(dirs)
+            else:
+                note = asking.session_note()
+            append = "\n\n".join(x for x in (note, context_note) if x)
+        elif readonly:  # only looks around and answers: never the owner's prompt, tools or permissions
             append = context_note
         else:
             ask = s["question_prompt"].strip() if self.notifier.telegram_ready and s["notify_questions"] else ""
@@ -805,16 +818,30 @@ class Scheduler:
             effort=row["effort"] or pcfg["effort"] or s["default_effort"],
             permission_mode="dontAsk" if readonly else (pcfg["permission_mode"] or s["default_permission_mode"]),
             permission_prompts_none=bool(s["permission_prompts_none"]),
-            allowed_tools=(list(claude_cli.READ_ONLY_TOOLS) + (list(taskcheck.CHECK_TOOLS) if checking else [])) if readonly
+            allowed_tools=(list(claude_cli.READ_ONLY_TOOLS) + (list(taskcheck.CHECK_TOOLS) if checking else [])
+                           + (list(asking.TOOLS) if question else [])) if readonly
             else claude_cli.split_rules(pcfg["allowed_tools"]),
             disallowed_tools=list(claude_cli.WRITE_TOOLS) if readonly else claude_cli.split_rules(pcfg["disallowed_tools"]),
             append_prompt=append,
-            max_turns=40 if autoconfig else 80 if checking else int(pcfg["max_turns"] or s["max_turns"] or 0),
+            max_turns=40 if autoconfig else 80 if checking or question else int(pcfg["max_turns"] or s["max_turns"] or 0),
             max_budget_usd=max_budget,
             add_dirs=extra_dirs,
         )
         return {"pcfg": pcfg, "kind": kind, "prompt": prompt, "session_id": session_id, "resume_id": resume_id,
-                "spec": spec, "readonly": readonly, "interactive": interactive, "context": context, "uploads": uploads}
+                "spec": spec, "readonly": readonly, "question": question, "interactive": interactive,
+                "context": context, "uploads": uploads}
+
+    def _project_question(self, row: dict, remote: bool) -> tuple[str, list[str]]:
+        """The system prompt of a question about the project, and the folders of its session transcripts
+        (on the server only: a device doesn't have them)."""
+        project = {"id": row["project_id"], "name": row["project_name"], "path": row["project_path"]}
+        try:
+            sessions = asking.project_sessions(self.db, self.sessions, project)
+        except OSError as exc:
+            log.warning("sessions of project %s for a question: %s", row["project_id"], exc)
+            sessions = []
+        dirs = [] if remote else asking.session_dirs(sessions)
+        return asking.project_note(project, asking.project_tasks(self.db, row["project_id"]), sessions, dirs), dirs
 
     def _prior_cost(self, resume_id: str | None, kind: str) -> float:
         if not resume_id or kind == "fork":
@@ -864,7 +891,8 @@ class Scheduler:
                                                            plan["session_id"], plan["resume_id"], plan["spec"])
         readonly, interactive = plan["readonly"], plan["interactive"]
 
-        snap = await asyncio.to_thread(gitops.snapshot, path)
+        # A question changes nothing and may run next to the project's task: that task's changes are not its own.
+        snap = {} if plan["question"] else await asyncio.to_thread(gitops.snapshot, path)
         if kind == "resume" and snap.get("git") and not snap.get("clean"):
             # Leftovers of this task's own interrupted run don't block the final auto-commit.
             if set(snap.get("dirty") or {}) <= self._own_changes(task_id):
@@ -911,6 +939,7 @@ class Scheduler:
             task_id=task_id, project_id=project_id, run_id=run_id, kind=kind, prompt=prompt, proc=proc,
             billing=billing, model=model, title=row["title"], project_name=row["project_name"], path=path,
             snapshot=snap, auto_commit=bool(pcfg["auto_commit"]) and not readonly, started=time.time(), session_id=session_id,
+            shares_project=plan["question"],
             prior_session_cost=prior_cost, stdin_text=stdin_text, last_event=time.time(), interactive=interactive,
             forced=bool(row["forced"]),
         )
@@ -964,6 +993,7 @@ class Scheduler:
             snapshot={}, auto_commit=job["auto_commit"], started=time.time(), session_id=session_id,
             prior_session_cost=self._prior_cost(resume_id, kind), last_event=time.time(),
             interactive=plan["interactive"], forced=bool(row["forced"]), device_id=device["id"], device_name=device["name"],
+            shares_project=plan["question"],
         )
         self._mark_started(handle, row, "subscription")
         self.devices.send_job(device["id"], job)
@@ -1349,7 +1379,7 @@ class Scheduler:
             or (is_error and claude_cli.looks_like_limit(result_text, api_error))))
 
         proposal_error = None
-        service = task is not None and task.get("origin") in ("autoconfig", taskcheck.ORIGIN)
+        service = task is not None and task.get("origin") in ("autoconfig", taskcheck.ORIGIN, *asking.ORIGINS)
         check_summary = ""
         if success and task is not None and task.get("origin") == taskcheck.ORIGIN:
             proposal_error, check_summary = self._apply_check(task, result_text)

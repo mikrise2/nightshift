@@ -1157,6 +1157,10 @@ function ProjectView(id, tab, params) {
           if (r) toast(r.queued ? tr('Tasks sent to the queue: {queued}', { queued: r.queued }) : tr('No unfinished tasks for Claude'), r.queued ? 'ok' : '');
         },
       }, tr('▶ Run all unfinished')),
+      h('a', {
+        class: 'btn', href: `#/p/${id}/sessions?ask=1`,
+        title: tr('Ask Claude about the project: it reads the code, the git history, the tasks and the sessions, changes nothing and answers'),
+      }, tr('❓ Ask about the project')),
       h('button', {
         title: tr('Claude looks through the project (read only: code, git, services on the server) and ticks off the tasks that are already done, for example by hand'),
         onclick: async () => {
@@ -1173,7 +1177,7 @@ function ProjectView(id, tab, params) {
   const refreshHead = debounce(() => loadProject().catch(() => {}), 700);
   const factories = {
     tasks: ProjectTasks, artifacts: ProjectArtifacts, versions: ProjectVersions, status: ProjectStatus, settings: ProjectSettings,
-    sessions: p => SessionsView({ projectId: p.id, embedded: true }),
+    sessions: (p, params) => SessionsView({ projectId: p.id, embedded: true }, params),
     claude: p => ClaudeMaterial({ projectId: p.id, embedded: true }),
   };
 
@@ -2347,7 +2351,7 @@ function sessionRow(s) {
     h('div', { class: 'tiny faint row wrap', style: 'gap:2px 12px' }, meta));
 }
 
-function newSessionForm(defaultProjectId, onCloudQueued) {
+function newSessionForm(defaultProjectId, onCloudQueued, askFirst = false) {
   const projects = S.projects || [];
   if (!projects.length) {
     return h('div', { class: 'card' }, empty(tr('Add a project first'), tr('A session works in the project folder on the server.')),
@@ -2368,14 +2372,23 @@ function newSessionForm(defaultProjectId, onCloudQueued) {
   const submit = h('button', { class: 'primary', type: 'submit' }, tr('Start a session'));
   const serverOnly = h('div', { class: 'form-grid', style: 'grid-template-columns:1fr 1fr' }, field(tr('Model'), model), field('Effort', effort));
   const files = attachments();
+  const ask = h('input', { type: 'checkbox', checked: askFirst });
+  const heading = h('h3');
 
   const update = () => {
     const p = projects.find(x => String(x.id) === projectSel.value);
+    if (ask.checked && where.value === 'cloud') where.value = 'server';
+    [...where.options].forEach(o => { if (o.value === 'cloud') o.disabled = ask.checked; });
     const cloud = where.value === 'cloud';
     serverOnly.classList.toggle('hidden', cloud);
     files.setEnabled(!cloud);
-    submit.textContent = cloud ? tr('Send to the cloud') : tr('Start a session');
-    if (cloud && p && !p.cloud_ready) {
+    heading.textContent = ask.checked ? tr('A question about the project') : tr('New session');
+    prompt.placeholder = ask.checked ? tr('What do you want to know? For example: “What was done this week and what is left?”  Ctrl+Enter sends')
+      : tr('What is needed? For example: “Find out why the tests fail and fix it”.  Ctrl+Enter sends');
+    submit.textContent = ask.checked ? tr('Ask') : cloud ? tr('Send to the cloud') : tr('Start a session');
+    if (ask.checked) {
+      fill(hint, tr('Claude reads the project: the code, the git history, its tasks in Nightshift, its Claude Code sessions and the material from claude.ai. It changes nothing, doesn\'t wait for a running task, and its answer opens as a session where you can ask more.'));
+    } else if (cloud && p && !p.cloud_ready) {
       fill(hint, h('div', { class: 'callout warn small' }, tr('Cloud runs are not set up for this project. '),
         h('a', { class: 'link', href: `#/p/${p.id}/settings` }, tr('Set it up in a couple of minutes →'))));
     } else if (cloud) {
@@ -2390,6 +2403,7 @@ function newSessionForm(defaultProjectId, onCloudQueued) {
   };
   projectSel.addEventListener('change', update);
   where.addEventListener('change', update);
+  ask.addEventListener('change', update);
   update();
 
   const form = h('form', {
@@ -2405,7 +2419,7 @@ function newSessionForm(defaultProjectId, onCloudQueued) {
       const r = await act(() => post('/api/sessions', {
         project_id: Number(projectSel.value), prompt: prompt.value, title: title.value, where: onDevice ? 'server' : where.value,
         model: model.value, effort: effort.value, attachments: where.value === 'cloud' ? [] : files.ids(),
-        device_id: onDevice ? Number(where.value.slice(7)) : 0,
+        device_id: onDevice ? Number(where.value.slice(7)) : 0, ask: ask.checked,
       }));
       submit.disabled = false;
       if (!r) return;
@@ -2414,8 +2428,9 @@ function newSessionForm(defaultProjectId, onCloudQueued) {
       else { toast(tr('The cloud session is sent as soon as the limits allow'), 'ok'); prompt.value = ''; title.value = ''; if (onCloudQueued) onCloudQueued(); }
     },
   },
-  h('div', { class: 'card-head', style: 'margin-bottom:0' }, h('h3', {}, tr('New session'))),
+  h('div', { class: 'card-head', style: 'margin-bottom:0' }, heading),
   h('div', { class: 'form-grid', style: 'grid-template-columns:1fr 1fr' }, field(tr('Project'), projectSel), field(tr('Where'), where)),
+  h('label', { class: 'check small', title: tr('Claude only reads and answers: no edits, commits or deploys') }, ask, tr('❓ A question: Claude only reads the project and answers')),
   prompt, files.list, files.input, h('div', { class: 'row' }, files.button),
   h('div', { class: 'form-grid', style: 'grid-template-columns:1fr 1fr' }, field(tr('Name'), title), h('div')), serverOnly,
   h('div', { class: 'row wrap top' }, h('div', { class: 'grow' }, hint), submit));
@@ -2507,7 +2522,8 @@ function SessionsView(opts = {}, params) {
   let data = null;
   let cloud = null;
   let query = (params && params.get('q')) || '';
-  let showNew = false;
+  let askNew = Boolean(params && params.get('ask'));  // “❓ Ask about the project” opens the form as a question
+  let showNew = askNew;
   const listBox = h('div', { class: 'col', style: 'gap:8px' });
   const cloudBox = h('div');
   const newBox = h('div');
@@ -2543,14 +2559,15 @@ function SessionsView(opts = {}, params) {
   function render() {
     const search = h('input', { type: 'search', placeholder: tr('Search sessions'), value: query, style: 'max-width:280px' });
     search.addEventListener('input', debounce(() => { query = search.value; renderList(); }, 150));
-    const newBtn = h('button', { class: 'primary', onclick: () => { showNew = !showNew; renderNew(); } }, tr('+ New session'));
+    const newBtn = h('button', { class: 'primary', onclick: () => { showNew = !showNew; askNew = false; renderNew(); } }, tr('+ New session'));
+    const askBtn = h('button', { onclick: () => { showNew = !showNew || !askNew; askNew = true; renderNew(); } }, tr('❓ Ask'));
     fill(el,
       opts.embedded ? null : h('div', { class: 'page-head' },
         h('div', { class: 'grow' }, h('h1', {}, tr('Sessions')),
           h('div', { class: 'sub' }, tr('All Claude Code sessions on the server and the cloud sessions started from here. Continue any of them or start a new one. '),
             h('a', { class: 'link', href: '#/claude' }, tr('Chats and artifacts from claude.ai →')))),
-        newBtn),
-      opts.embedded ? h('div', { class: 'row', style: 'margin-bottom:12px' }, h('span', { class: 'spacer' }), newBtn) : null,
+        h('div', { class: 'row' }, askBtn, newBtn)),
+      opts.embedded ? h('div', { class: 'row', style: 'margin-bottom:12px' }, h('span', { class: 'spacer' }), askBtn, newBtn) : null,
       newBox,
       h('div', { class: 'grid', style: 'grid-template-columns:minmax(0,3fr) minmax(280px,2fr);align-items:start' },
         h('div', { class: 'col', style: 'gap:10px;min-width:0' },
@@ -2565,7 +2582,7 @@ function SessionsView(opts = {}, params) {
   }
 
   function renderNew() {
-    fill(newBox, showNew ? h('div', { style: 'margin-bottom:18px' }, newSessionForm(projectId, () => { showNew = false; load(); })) : null);
+    fill(newBox, showNew ? h('div', { style: 'margin-bottom:18px' }, newSessionForm(projectId, () => { showNew = false; load(); }, askNew)) : null);
     if (showNew) { const ta = newBox.querySelector('textarea'); if (ta) ta.focus(); }
   }
 
@@ -2800,6 +2817,7 @@ function SessionView(id) {
           h('div', { class: 'row', style: 'gap:10px' }, h('h1', { class: 'grow', style: 'min-width:0;overflow-wrap:anywhere' }, s.title), sessionStatus(s)),
           h('div', { class: 'sub row wrap', style: 'gap:4px 14px' },
             s.device_id ? deviceBadge(s.device_name || deviceName(s.device_id)) : null,
+            s.ask ? h('span', { class: 'badge', title: tr('A question: Claude only reads and answers, here and in the next messages') }, tr('❓ read only')) : null,
             s.cwd ? h('span', { class: 'mono small' }, s.cwd) : null,
             s.git_branch && s.git_branch !== 'HEAD' ? h('span', { class: 'small' }, '⎇ ', s.git_branch) : null,
             s.source ? h('span', { class: 'small' }, s.source) : null,
@@ -2869,7 +2887,14 @@ function SessionView(id) {
     const text = h('textarea', { rows: 3, value: draft, placeholder: busy ? tr('You can type the next message: it can be sent when Claude finishes') : tr('Message to Claude…  Ctrl+Enter sends') });
     text.addEventListener('input', () => { draft = text.value; });
     const fork = h('input', { type: 'checkbox' });
+    const ask = h('input', { type: 'checkbox' });
     const send = h('button', { class: 'primary', type: 'submit', disabled: busy || blocked }, tr('Send'));
+    const mode = () => {  // a branch-off and a question both start a new session: only one of them at a time
+      send.textContent = ask.checked ? tr('Ask') : tr('Send');
+      if (!busy) text.placeholder = ask.checked ? tr('A question about this session: Claude answers in a branch-off and changes nothing') : tr('Message to Claude…  Ctrl+Enter sends');
+    };
+    fork.addEventListener('change', () => { if (fork.checked) ask.checked = false; mode(); });
+    ask.addEventListener('change', () => { if (ask.checked) fork.checked = false; mode(); });
     const files = composerFiles;
     const form = h('form', {
       class: 'composer card col',
@@ -2879,11 +2904,12 @@ function SessionView(id) {
         if (files.busy()) { toast(tr('Wait for the files to upload')); return; }
         if (!text.value.trim()) { if (files.ids().length) toast(tr('Write what to do with the files')); return; }
         send.disabled = true;
-        const r = await act(() => post(`/api/sessions/${id}/message`, { text: text.value, fork: fork.checked, attachments: files.ids() }));
+        const r = await act(() => post(`/api/sessions/${id}/message`, { text: text.value, fork: fork.checked, ask: ask.checked, attachments: files.ids() }));
         send.disabled = false;
         if (!r) return;
         draft = '';
         files.clear();
+        if (ask.checked) { toast(tr('The question goes to Claude: the answer opens as soon as it starts'), 'ok'); followFork(r.task_id); return; }
         if (fork.checked) { toast(tr('The branch-off is starting: it opens as soon as it appears'), 'ok'); followFork(r.task_id); return; }
         await refresh();
         renderComposer();
@@ -2893,6 +2919,7 @@ function SessionView(id) {
     h('div', { class: 'row wrap' },
       files.button,
       h('label', { class: 'check small', title: tr('A new session with the same context; this one stays as it is') }, fork, tr('Branch off: continue in a new session')),
+      h('label', { class: 'check small', title: tr('Claude answers with this conversation in its context, in a new session, and changes nothing; this session stays as it is') }, ask, tr('❓ Ask about this session')),
       h('span', { class: 'spacer' }),
       h('span', { class: 'tiny faint' }, s.project_name ? tr('in the project “{project_name}”', { project_name: s.project_name }) : tr('the project appears automatically')), send));
     text.addEventListener('keydown', e => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) form.requestSubmit(); });
@@ -2907,6 +2934,7 @@ function SessionView(id) {
       const sid = t && t.task.session_id;
       if (sid && sid !== id) { location.hash = `#/s/${sid}`; return; }
       if (t && t.task.status === 'failed') { toast(tr('The branch-off didn\'t start: ') + (t.task.last_error || ''), 'err'); return; }
+      if (t && i === 4 && t.task.status === 'queued' && t.task.wait_reason) toast(t.task.wait_reason);
     }
   }
 
