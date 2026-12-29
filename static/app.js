@@ -1878,7 +1878,7 @@ function ProjectSettings(project, _params, reloadProject) {
   const healthCmd = h('input', { type: 'text', class: 'mono', value: c.health_cmd, placeholder: 'docker compose ps --status running' });
   const services = h('textarea', { class: 'mono', rows: 2, value: c.services, placeholder: 'my-app\nmy-app-worker' });
   const links = h('textarea', { class: 'mono', rows: 3, value: c.links, placeholder: tr('Site | https://my-app.example.com\nRepository | https://github.com/me/my-app') });
-  const deployCmd = h('input', { type: 'text', class: 'mono', value: c.deploy_cmd || '', placeholder: 'python3 -m pytest -q && bash deploy/self-update.sh' });
+  const deployCmd = h('input', { type: 'text', class: 'mono', value: c.deploy_cmd || '', placeholder: '.venv/bin/python -m pytest -q && bash deploy/self-update.sh' });
   const deployTimeout = h('input', { type: 'number', min: 1, max: 600, value: c.deploy_timeout_min || 30 });
   const deployClean = h('input', { type: 'checkbox', checked: c.deploy_require_clean !== false });
   const deviceSel = select(deviceChoices(), String(c.device_id || 0));

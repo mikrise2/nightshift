@@ -27,7 +27,7 @@ the interface also has a Russian translation.
 
 ## Rules
 
-- Tests: `.venv/bin/python -m pytest -q` (on the server `python3 -m pytest -q` works in a task's environment).
+- Tests: `.venv/bin/python -m pytest -q`, on the server too (the system `python3` there has no pytest).
   Tests that need Linux (/proc, cgroups, systemd, GNU coreutils) are skipped on a Mac (`LINUX_ONLY`); on the
   server dev/deploy.sh runs all of them before a rollout.
 - Only committed code with green tests is rolled out. Commit message: `Nightshift X.Y.Z: what changed`; the
