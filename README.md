@@ -488,8 +488,9 @@ What it can do:
   the text of the message, an album becomes one message. A caption can be a command: `/task lay it out from
   the mockup`.
 - **Commands.** `/new` a new session, `/task` a task for the queue, `/tasks` and `/sessions` lists with
-  buttons (stop, run now, take out of the queue, write), `/status` the queue and the limits, `/pause` and
-  `/resume` pause the queue. The text can come right away: `/new fix the sign-in`.
+  buttons (stop, run now, take out of the queue, write), `/status` the queue, the limits and the machines on pause, `/pause` and
+  `/resume` pause the queue, `/pausedevice` and `/resumedevice` pause or resume one machine (the server or a
+  device, picked with buttons). The text can come right away: `/new fix the sign-in`.
 - **Quiet hours.** In "Settings → Notifications and checks → Quiet hours in Telegram" set a time, for example
   `23:00-08:00`: notifications at that time arrive silently (the time zone is from "Schedule").
 

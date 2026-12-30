@@ -51,7 +51,8 @@ COMMANDS = [
     ("new", "New session with Claude"), ("task", "New task for the queue"),
     ("ask", "A question about a project: Claude only reads and answers"), ("tasks", "Tasks: running, waiting, failed"),
     ("sessions", "Recent sessions"), ("status", "Queue and limits"), ("pause", "Pause the queue"),
-    ("resume", "Resume the queue"), ("cancel", "Cancel the input you started"), ("help", "What the bot can do"),
+    ("resume", "Resume the queue"), ("pausedevice", "Pause a machine: the server or a device"),
+    ("resumedevice", "Resume a paused machine"), ("cancel", "Cancel the input you started"), ("help", "What the bot can do"),
 ]
 HELP = (
     "I forward errors, questions and answers of Claude from Nightshift and pass your messages to it.\n\n"
@@ -697,6 +698,8 @@ class TelegramBot:
             await self._act(self.actions.scheduler_toggle(name))
             await self.say("⏸ " + tr("The queue is paused: new tasks won't start, the running one will finish.") if name == "pause"
                            else "▶️ " + tr("The queue works again."))
+        elif name in ("pausedevice", "resumedevice"):
+            await self._pick_machine(name == "pausedevice")
         elif name == "cancel":
             await self.say(tr("Cancelled."))
         elif name in ("start", "help"):
@@ -797,6 +800,42 @@ class TelegramBot:
                            what, tr("Write what to do."))
                        + " " + tr("Changed your mind? /cancel"), ref=ref)
 
+    # ------------------------------------------------------------------ pausing a machine
+    def _machines(self) -> list[tuple[int, str, bool]]:
+        """(device id or 0 for the server, name, paused) of every machine tasks can run on."""
+        machines = [(0, tr("Server"), bool(self.settings.get("server_paused")))]
+        devices = getattr(self.scheduler, "devices", None)
+        if devices is not None:
+            machines += [(d["id"], d["name"], bool(d.get("paused"))) for d in devices.list()]
+        return machines
+
+    async def _pick_machine(self, pause: bool) -> None:
+        choice = [m for m in self._machines() if m[2] != pause]
+        if not choice:
+            await self.say(tr("Every machine is already paused. To resume one: /resumedevice") if pause
+                           else tr("No machine is paused."))
+            return
+        verb = "pause" if pause else "resume"
+        buttons = [(("🖥 " if not i else "💻 ") + name, f"m:{verb}:{i}") for i, name, _ in choice]
+        await self.say(tr("Which machine should be paused? Nothing starts there until it is resumed; "
+                          "a running task stops softly and goes on in the same session after the resume.") if pause
+                       else tr("Which machine should be resumed?"),
+                       [buttons[i:i + 2] for i in range(0, len(buttons), 2)])
+
+    async def _machine_picked(self, verb: str, device_id: int) -> str:
+        pause = verb == "pause"
+        name = next((n for i, n, _ in self._machines() if i == device_id), None)
+        if name is None:
+            raise Refused(tr("This device no longer exists."))
+        stopped = (await self._act(self.actions.pause_machine(device_id or None, pause))).get("stopped", 0)
+        if pause:
+            await self.say("⏸ " + tr("“{name}” is paused: nothing starts there until it is resumed.", name=name)
+                           + (" " + tr("Tasks paused: {n}.", n=stopped) if stopped else ""),
+                           [[("▶️ " + tr("Resume"), f"m:resume:{device_id}")]])
+        else:
+            await self.say("▶️ " + tr("“{name}” works again.", name=name))
+        return tr("Paused") if pause else tr("Resumed")
+
     # ------------------------------------------------------------------ lists and cards
     def _task(self, task_id: int) -> dict:
         task = self.db.one("SELECT t.*, p.name AS project_name FROM tasks t JOIN projects p ON p.id = t.project_id "
@@ -851,6 +890,9 @@ class TelegramBot:
         for run in data["running"]:
             minutes = max(0, int((time.time() - run["started"]) // 60))
             lines.append("▶️ " + tr("{project}: “{title}” — {min} min", project=run['project_name'], title=clip(run['title'], 80), min=minutes))
+        paused_machines = [name for _, name, paused in self._machines() if paused]
+        if paused_machines:
+            lines.append("⏸ " + tr("Machines on pause: {names}", names=", ".join(paused_machines)))
         counts = data["counts"]
         lines.append(tr("In the queue: {queued} · paused: {paused} · failed: {failed}", queued=counts.get('queued', 0),
                         paused=counts.get('paused', 0), failed=counts.get('failed', 0)))
@@ -976,6 +1018,8 @@ class TelegramBot:
         elif kind == "c":
             self._discard(self._draft(args[0], take=True)[1])
             return tr("Cancelled")
+        elif kind == "m":
+            return await self._machine_picked(args[0], int(args[1]))
         elif kind == "x":
             return await self._task_action(args[0], int(args[1]), message)
         return None

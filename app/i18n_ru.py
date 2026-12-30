@@ -1175,6 +1175,23 @@ RU: dict[str, str] = {
     "Paused: the device “{name}” is paused; the task goes on in the same session when it is resumed": "На паузе: устройство «{name}» на паузе; задача продолжится в той же сессии, когда его возобновят",
     "Paused: the server is paused; the task goes on in the same session when it is resumed": "На паузе: сервер на паузе; задача продолжится в той же сессии, когда его возобновят",
     "{project}: “{title}” is paused — {reason}": "{project}: «{title}» на паузе — {reason}",
+    # the Telegram bot: pausing a machine
+    "Pause a machine: the server or a device": "Поставить машину на паузу: сервер или устройство",
+    "Resume a paused machine": "Снять машину с паузы",
+    "Server": "Сервер",
+    "Every machine is already paused. To resume one: /resumedevice": "Все машины уже на паузе. Снять с паузы: /resumedevice",
+    "No machine is paused.": "Ни одна машина не на паузе.",
+    "Which machine should be paused? Nothing starts there until it is resumed; a running task stops softly and goes on in the same session after the resume.":
+        "Какую машину поставить на паузу? Там ничего не запустится, пока пауза не снята; идущая задача мягко остановится и продолжится в той же сессии после снятия паузы.",
+    "Which machine should be resumed?": "С какой машины снять паузу?",
+    "This device no longer exists.": "Этого устройства больше нет.",
+    "“{name}” is paused: nothing starts there until it is resumed.": "«{name}» на паузе: там ничего не запустится, пока пауза не снята.",
+    "Tasks paused: {n}.": "Задач поставлено на паузу: {n}.",
+    "Resume": "Снять с паузы",
+    "“{name}” works again.": "«{name}» снова работает.",
+    "Paused": "На паузе",
+    "Resumed": "Пауза снята",
+    "Machines on pause: {names}": "Машины на паузе: {names}",
 }
 
 # Words with Russian plural forms for i18n.plural(): the English singular -> (one, few, many).

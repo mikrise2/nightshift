@@ -1764,6 +1764,11 @@ def create_app(cfg: Config | None = None) -> FastAPI:
         action(scheduler.check_extend, task_id)
         action(scheduler.extend_prompt, task_id, with_attachments(task_id, text, files))
 
+    async def telegram_pause_machine(device_id: int | None, paused: bool) -> dict:
+        if device_id:
+            return await change_device(device_id, DevicePatchIn(paused=paused))
+        return await server_toggle("pause" if paused else "resume")
+
     telegram.uploads = uploads
     telegram.actions = SimpleNamespace(
         scheduler_toggle=scheduler_toggle, list_sessions=telegram_sessions, get_session=telegram_session,
@@ -1773,7 +1778,7 @@ def create_app(cfg: Config | None = None) -> FastAPI:
         followup=lambda task_id, text, files: followup_task(task_id, FollowupIn(prompt=text, attachments=files)),
         create_session=lambda project_id, text, files, ask=False: create_session(
             SessionIn(project_id=project_id, prompt=text, attachments=files, ask=ask)),
-        create_task=telegram_create_task, extend_task=telegram_extend_task,
+        create_task=telegram_create_task, extend_task=telegram_extend_task, pause_machine=telegram_pause_machine,
     )
 
     # ------------------------------------------------------------------ attachments

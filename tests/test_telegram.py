@@ -420,3 +420,35 @@ def test_quiet_hours(client, linked):
     assert client.patch("/api/settings", json={"telegram_quiet_hours": "00:00-24:00"}).status_code == 200
     client.post("/api/telegram/test")
     assert linked.wait("Nightshift is in touch")["disable_notification"] is True
+
+
+def test_pause_and_resume_a_machine(client, env, linked):
+    device = client.post("/api/devices", json={"name": "MacBook"}).json()
+    device_id = device.get("id") or device["device"]["id"]
+    linked.write("/resumedevice")
+    linked.wait("No machine is paused")
+    linked.write("/pausedevice")
+    menu = linked.wait("Which machine should be paused?")
+    assert [b["text"] for row in menu["reply_markup"]["inline_keyboard"] for b in row] == ["🖥 Server", "💻 MacBook"]
+    linked.press(menu, "MacBook")
+    done = linked.wait("“MacBook” is paused")
+    assert client.app_ref.state.devices.paused(device_id)
+    linked.write("/pausedevice")
+    linked.press(linked.wait("Which machine should be paused?"), "Server")
+    linked.wait("“Server” is paused")
+    assert client.get("/api/settings").json()["settings"]["server_paused"]
+    linked.write("/status")
+    linked.wait("Machines on pause: Server, MacBook")
+    linked.write("/pausedevice")
+    linked.wait("Every machine is already paused")
+    linked.press(done, "Resume")                                   # the button under the notice
+    linked.wait("“MacBook” works again")
+    assert not client.app_ref.state.devices.paused(device_id)
+    linked.write("/resumedevice")
+    menu = linked.wait("Which machine should be resumed?")
+    assert [b["text"] for row in menu["reply_markup"]["inline_keyboard"] for b in row] == ["🖥 Server"]
+    linked.press(menu, "Server")
+    linked.wait("“Server” works again")
+    assert not client.get("/api/settings").json()["settings"]["server_paused"]
+    linked.write("/status")
+    assert "Machines on pause" not in linked.wait("Queue:")["text"]
